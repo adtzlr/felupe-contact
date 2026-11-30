@@ -91,7 +91,7 @@ def connected_bodies(cells, npoints):
     return connected_components(graph, directed=False, return_labels=True)[1]
 
 
-def sparse_vector(values, dofs, size):
+def sparse_vector(values, dofs, size, dtype=None):
     """Return a sparse vector, assembled from the vectors of the face-pairs.
 
     Parameters
@@ -102,6 +102,9 @@ def sparse_vector(values, dofs, size):
         The degrees of freedom of the face-pairs.
     size : int
         The size of the vector.
+    dtype : data-type or None, optional
+        The data type of the sparse vector. If None, the data type of the values is
+        used (default is None).
 
     Returns
     -------
@@ -118,7 +121,7 @@ def sparse_vector(values, dofs, size):
 
     vector = np.bincount(dofs.T.ravel(), weights=values.ravel(), minlength=size)
 
-    return csr_matrix(vector.reshape(-1, 1))
+    return csr_matrix(vector.reshape(-1, 1), dtype=dtype or values.dtype)
 
 
 def sparsity_pattern(dofs, size, dim):
@@ -153,7 +156,7 @@ def sparsity_pattern(dofs, size, dim):
     return SparsityPattern(field, field)
 
 
-def sparse_matrix(values, pattern, dim):
+def sparse_matrix(values, pattern, dim, dtype=None):
     """Return a sparse matrix, assembled from the stiffness matrices of the face-pairs
     by a sparsity pattern of FElupe.
 
@@ -165,6 +168,9 @@ def sparse_matrix(values, pattern, dim):
         The sparsity pattern of the face-pairs, see :func:`sparsity_pattern`.
     dim : int
         The number of the components per point.
+    dtype : data-type or None, optional
+        The data type of the sparse matrix. If None, the data type of the values is
+        used (default is None).
 
     Returns
     -------
@@ -181,7 +187,9 @@ def sparse_matrix(values, pattern, dim):
 
     n, npairs = values.shape[1:]
 
-    return pattern.assemble(values.reshape(n // dim, dim, n // dim, dim, npairs))
+    matrix = pattern.assemble(values.reshape(n // dim, dim, n // dim, dim, npairs))
+
+    return matrix.astype(dtype or values.dtype, copy=False)
 
 
 def contiguous(arrays):
@@ -3062,13 +3070,17 @@ class SolidBodyContact:
         store the assembled sparse vector in the results."""
 
         ndof = self.pairs[0].ndof
+        dtype = self.field[0].values.dtype
 
         if values:
             force = sparse_vector(
-                np.concatenate(values, axis=-1), np.concatenate(dofs), size=ndof
+                np.concatenate(values, axis=-1),
+                np.concatenate(dofs),
+                size=ndof,
+                dtype=dtype,
             )
         else:
-            force = csr_matrix((ndof, 1))
+            force = csr_matrix((ndof, 1), dtype=dtype)
 
         if resize is not None:
             force.resize(*resize.shape)
@@ -3084,6 +3096,7 @@ class SolidBodyContact:
 
         ndof = self.pairs[0].ndof
         dim = self.pairs[0].dim
+        dtype = self.field[0].values.dtype
 
         if values:
             dofs = np.concatenate(dofs)
@@ -3094,10 +3107,10 @@ class SolidBodyContact:
                 self._pattern = (dofs, sparsity_pattern(dofs, ndof, dim))
 
             stiffness = sparse_matrix(
-                np.concatenate(values, axis=-1), self._pattern[1], dim
+                np.concatenate(values, axis=-1), self._pattern[1], dim, dtype=dtype
             )
         else:
-            stiffness = csr_matrix((ndof, ndof))
+            stiffness = csr_matrix((ndof, ndof), dtype=dtype)
 
         if resize is not None:
             stiffness.resize(*resize.shape)
