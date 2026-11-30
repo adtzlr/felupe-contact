@@ -3,6 +3,9 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+### Fixed
+- Fixed the assembly of the contact force vector and the contact stiffness matrix of `SolidBodyContact` and `SolidBodyContactNitsche` for fields in single precision. Both are now assembled in the data type of the displacement field, they were always assembled in `float64`. The Jacobian of the Newton-Raphson method (the sum of the solid bodies in `float32` and the contact in `float64`) was in `float64`, hence the estimated round-off of the residual forces of FElupe was too small and the Newton-Raphson method stalled for a stiff body in contact (#16).
+
 ## [0.1.0] - 2026-11-26
 
 ### Added
