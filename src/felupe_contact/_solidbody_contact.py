@@ -2132,13 +2132,21 @@ class SolidBodyContact:
     max_distance : float or None, optional
         The maximum distance between an integration point of the secondary surface and
         a face of the primary surface which is considered by the contact search
-        (default is None). If None, five times the characteristic size of the faces of
-        the contact surfaces is used. This limits the maximum detectable penetration.
-        It must be smaller than the distance between two opposed faces which are not
-        able to touch, e.g. the distance between the top and the bottom face of a body,
-        because such a face-pair is detected as a deeply penetrated one otherwise.
-        Decrease it for a coarse mesh of a small body, where the default is larger than
-        the body itself.
+        (default is None). If None, the characteristic size of the faces of the contact
+        surfaces is used. This limits the maximum detectable penetration. It must be
+        smaller than the distance between two opposed faces which are not able to
+        touch, e.g. the distance between the top and the bottom face of a body or
+        between the free outer face of the secondary body and the back face of the
+        primary body, because such a face-pair is detected as a deeply penetrated one
+        otherwise. The penetration of a converged state is only a small fraction of the
+        size of a face, i.e. the default covers the expected penetrations. Decrease it
+        for a body which is thinner than the size of a face, e.g. a thin layer with one
+        flat cell through its thickness. Increase it for a small penalty stiffness with
+        large penetrations or for large increments: an integration point which
+        penetrates deeper than ``max_distance`` within one increment is not detected,
+        e.g. in the first iteration of a displacement-controlled body which moves
+        rigidly by the whole increment, and the body passes through the primary
+        surface.
     candidates : int, optional
         The number of candidate faces of the primary surface which are evaluated per
         integration point of the secondary surface (default is 8).
@@ -2652,9 +2660,14 @@ class SolidBodyContact:
         if smoothing is None:
             self.smoothing = 1e-2 * self.size
 
+        # the maximum detectable penetration. the penetration of a converged state is a
+        # small fraction of a face, hence a search depth of one face covers the expected
+        # penetrations. a deeper search detects opposed faces which are not able to
+        # touch, e.g. the free outer face of the secondary body and the back face of the
+        # primary body, as deeply penetrated ones
         self.max_distance = max_distance
         if max_distance is None:
-            self.max_distance = 5 * self.size
+            self.max_distance = 1.0 * self.size
 
         # the tangential penalty stiffness is proportional to the contact pressure,
         # unless a constant tangential penalty stiffness is given

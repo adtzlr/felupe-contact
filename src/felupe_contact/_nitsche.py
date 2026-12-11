@@ -634,8 +634,9 @@ class SolidBodyContactNitsche(SolidBodyContact):
         contact zone (weighted) and this flag has no effect.
     max_distance : float or None, optional
         The maximum penetration of an integration point of the secondary surface which
-        is considered by the contact search (default is None). If None, five times the
-        characteristic size of the faces of the contact surfaces is used.
+        is considered by the contact search (default is None). If None, the
+        characteristic size of the faces of the contact surfaces is used, see
+        :class:`~felupe_contact.SolidBodyContact`.
     max_gap : float or None, optional
         The maximum (positive) gap of an integration point in front of the primary
         surface which is considered by the contact search (default is None). If None,

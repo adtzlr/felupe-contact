@@ -3,6 +3,9 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+### Changed
+- Changed the default maximum distance of the contact search (`max_distance`) of `SolidBodyContact` and `SolidBodyContactNitsche` from five times to one times the characteristic size of the faces of the contact surfaces. The former default exceeded the distance of opposed faces which are not able to touch for bodies with only a few cells through their thickness, e.g. the free outer face of a rubber layer and the back face of a thin metal plate. Such a face-pair was detected as a deeply penetrated one and the Newton-Raphson method did not converge (#19). An integration point which penetrates deeper than `max_distance` within one increment is not detected, i.e. a large increment requires a larger `max_distance` or a cutback.
+
 ## [0.1.1] - 2026-11-30
 
 ### Fixed
