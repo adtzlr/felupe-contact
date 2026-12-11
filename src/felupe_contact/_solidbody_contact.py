@@ -91,6 +91,72 @@ def connected_bodies(cells, npoints):
     return connected_components(graph, directed=False, return_labels=True)[1]
 
 
+def disjoint_cells(cells, cells_primary):
+    """Return True if two point-connectivities have no cell in common, e.g. the cells
+    of two solid bodies, which may share points (a bonded interface), but no cells.
+
+    Parameters
+    ----------
+    cells : ndarray of shape (ncells, npoints_per_cell)
+        The point-connectivity of the cells of the first solid body.
+    cells_primary : ndarray of shape (ncells_primary, npoints_per_cell)
+        The point-connectivity of the cells of the second solid body.
+
+    Returns
+    -------
+    bool
+        True if no cell (with the same points, in any order) is in both
+        point-connectivities.
+    """
+
+    if cells is cells_primary:
+        return False
+
+    if cells.shape[1] != cells_primary.shape[1]:
+        return True
+
+    # the points of a cell are sorted, i.e. a cell is identified by its set of points
+    a = np.unique(np.sort(cells, axis=1), axis=0)
+    b = np.unique(np.sort(cells_primary, axis=1), axis=0)
+
+    return len(np.unique(np.concatenate([a, b]), axis=0)) == len(a) + len(b)
+
+
+def body_labels(cells, npoints, separate=False):
+    """Return the labels of the bodies for the points of the secondary and the primary
+    surface.
+
+    Parameters
+    ----------
+    cells : list of ndarray
+        The point-connectivities of the cells of the secondary and the primary surface,
+        e.g. the cells of their solid bodies.
+    npoints : int
+        The number of points of the mesh.
+    separate : bool, optional
+        Flag to label the cells of both surfaces separately (default is False). If
+        True, two faces of different surfaces are always located on different bodies,
+        even if they share points, e.g. at a bonded interface of two solid bodies. If
+        False, the bodies are the connected bodies of the cells of both surfaces.
+
+    Returns
+    -------
+    labels : ndarray of shape (npoints,)
+        The labels of the bodies for the points of the secondary surface.
+    labels_primary : ndarray of shape (npoints,)
+        The labels of the bodies for the points of the primary surface.
+    """
+
+    if not separate:
+        labels = connected_bodies(cells, npoints)
+        return labels, labels
+
+    labels = connected_bodies(cells[0], npoints)
+    labels_primary = connected_bodies(cells[1], npoints) + labels.max() + 1
+
+    return labels, labels_primary
+
+
 def sparse_vector(values, dofs, size, dtype=None):
     """Return a sparse vector, assembled from the vectors of the face-pairs.
 
@@ -367,6 +433,15 @@ class ContactSurfacePair:
         The point-connectivities of the cells of the solid bodies, which are used to
         identify the connected bodies of the mesh (default is None). If None, the cells
         of both boundary regions are used.
+    separate : bool, optional
+        Flag to label the cells of both surfaces separately, i.e. the faces of the two
+        solid bodies are always located on different bodies, even if they share points
+        (default is False), see :func:`body_labels`.
+    labels : tuple of ndarray or None, optional
+        The labels of the bodies for the points of the secondary and the primary surface
+        (default is None). If given, ``cells`` and ``separate`` are not used. This is
+        used for the second pass of a two-pass contact, which takes the exchanged labels
+        of the first pass.
 
     Notes
     -----
@@ -386,7 +461,9 @@ class ContactSurfacePair:
     is faster than a layout with leading batch-axes.
     """
 
-    def __init__(self, field, field_primary, weight=1.0, cells=None):
+    def __init__(
+        self, field, field_primary, weight=1.0, cells=None, separate=False, labels=None
+    ):
         self.field = field
         self.field_primary = field_primary
         self.weight = weight
@@ -488,9 +565,23 @@ class ContactSurfacePair:
 
         self.npoints_mesh = region.mesh.npoints
 
-        labels = connected_bodies(cells, self.npoints_mesh)
+        # the labels of the bodies for the points of both surfaces. two solid bodies
+        # may be labelled separately, i.e. they are different bodies, even if they share
+        # points, e.g. at a bonded interface of a rubber-metal part, see body_labels()
+        if labels is None:
+            labels = body_labels(cells, self.npoints_mesh, separate=separate)
+
+        self.labels = labels
+        labels, labels_primary = labels
+
         self.body = labels[self.cells_faces[:, 0]]
-        self.body_primary = labels[self.cells_faces_primary[:, 0]]
+        self.body_primary = labels_primary[self.cells_faces_primary[:, 0]]
+
+        # faces of different bodies which share points, e.g. the faces at the edge of a
+        # bonded interface. these neighbours are never in contact, like the neighbours
+        # of a face for self-contact
+        shared = np.intersect1d(self.cells_faces, self.cells_faces_primary)
+        self.shared = bool(np.any(labels[shared] != labels_primary[shared]))
 
         # the body of each integration point of the secondary surface. the integration
         # points are ordered by their quadrature point first, i.e. point = q * ncells + c
@@ -781,7 +872,10 @@ class ContactSurfacePair:
                 x = points[:, rows].T
                 rows = rows[np.all((x >= lower) & (x <= upper), axis=1)]
 
-                groups.append((rows, cols, candidates))
+                # the neighbours of faces of other bodies which share points with
+                # the face of an integration point occupy candidates of the query
+                k = candidates + self.nneighbours if self.shared else candidates
+                groups.append((rows, cols, k))
 
         # the faces of the previous evaluation
         previous = np.flatnonzero(self.face >= 0)
@@ -1068,8 +1162,9 @@ class ContactSurfacePair:
         # faces which share at least one point are neighbours and must not be in
         # contact. this also removes the projections of a face on itself, which occur
         # if the masks of both boundary regions are overlapping. neighbours belong to
-        # the same body, i.e. they are already skipped without self-contact
-        if self_contact:
+        # the same body, i.e. they are already skipped without self-contact, unless two
+        # solid bodies share points, e.g. at a bonded interface
+        if self_contact or self.shared:
             neighbour = np.any(
                 self.cells_faces[cell][:, :, None]
                 == self.cells_faces_primary[face][:, None, :],
@@ -2229,11 +2324,15 @@ class SolidBodyContact:
         criterion.
     self_contact : bool, optional
         Flag to consider face-pairs which belong to the same body of the mesh (default
-        is False). The bodies of a mesh are identified by their point-connectivity: two
-        faces belong to the same body if they are connected by a path of cells. For
-        self-contact, ``max_distance`` must be smaller than the thickness of a body. A
-        warning is raised if integration points are in contact with their own body in
-        the undeformed configuration.
+        is False), i.e. the contact of a body with itself. The bodies of a mesh are
+        identified by their point-connectivity: two faces belong to the same body if
+        they are connected by a path of cells. Two different solid bodies are always
+        different bodies, even if they share points, e.g. a rubber part which is
+        bonded to a metal part at a part of its surface. Their contact does not
+        require self-contact, but the contact of the free surface of the rubber with
+        itself does. For self-contact, ``max_distance`` must be smaller than the
+        thickness of a body. A warning is raised if integration points are in contact
+        with their own body in the undeformed configuration.
     geometric_stiffness : bool, optional
         Flag to add the geometric part of the contact stiffness matrix (default is
         True). This is required for a quadratic rate of convergence.
@@ -2399,7 +2498,12 @@ class SolidBodyContact:
     these criteria, a face would detect another face of its own body, which is located
     on the opposite side of the body or around a corner, as a valid contact partner.
     The bodies are identified by the cells of the given solid bodies or, for field
-    containers on boundary regions, by the cells of the boundary regions.
+    containers on boundary regions, by the cells of the boundary regions. Two
+    different solid bodies (without a common cell) are always different bodies, also
+    if they share points, e.g. at a bonded interface of a rubber-metal part. Faces
+    which share points are neighbours and never in contact, i.e. the faces of the
+    bonded interface are skipped, while the free surface of the rubber is able to
+    touch the metal without ``self_contact=True``.
 
     The contact search is designed for contact surfaces with all faces on the outline
     of the meshes. It is carried out in three phases, see
@@ -2699,6 +2803,14 @@ class SolidBodyContact:
                 "the penalty stiffness."
             )
 
+        # two different solid bodies, which have no cell in common, are different
+        # bodies, even if they share points (e.g. a bonded interface)
+        separate = (
+            cells is not None
+            and cells_primary is not None
+            and disjoint_cells(cells, cells_primary)
+        )
+
         # the cells of the solid bodies identify the connected bodies of the mesh. the
         # cells of a boundary region are used if no solid body is given
         cells = [
@@ -2706,13 +2818,23 @@ class SolidBodyContact:
             for surface, c in [(field, cells), (field_primary, cells_primary)]
         ]
 
-        self.pairs = [ContactSurfacePair(field, field_primary, cells=cells)]
+        self.pairs = [
+            ContactSurfacePair(
+                field,
+                field_primary,
+                weight=0.5 if two_pass else 1.0,
+                cells=cells,
+                separate=separate,
+            )
+        ]
 
+        # the labels of the bodies are shared by both passes, i.e. the roles of the
+        # surfaces (and of their labels) are exchanged for the second pass
         if two_pass:
-            self.pairs = [
-                ContactSurfacePair(field, field_primary, weight=0.5, cells=cells),
-                ContactSurfacePair(field_primary, field, weight=0.5, cells=cells),
-            ]
+            labels = self.pairs[0].labels[::-1]
+            self.pairs.append(
+                ContactSurfacePair(field_primary, field, weight=0.5, labels=labels)
+            )
 
         self.size = self.pairs[0].size
 

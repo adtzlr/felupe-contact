@@ -25,7 +25,7 @@ The contact couples the degrees of freedom of the bodies which are in contact. H
     >>> field = fem.FieldContainer([fem.Field(region, dim=3)])
     >>> solid = fem.SolidBody(umat=fem.NeoHooke(mu=1.0, bulk=50.0), field=field)
 
-The bodies of a mesh are identified by the connectivity of its cells: two faces belong to the same body if they are connected by a path of cells. Faces of the same body are never in contact, unless ``self_contact=True`` is given.
+The bodies of a mesh are identified by the connectivity of its cells: two faces belong to the same body if they are connected by a path of cells. Faces of the same body are never in contact, unless ``self_contact=True`` is given. Two different solid bodies (without a common cell) are always different bodies, even if they share points. E.g., a rubber part which is bonded to a metal part at a part of its surface touches the metal part with its free surface without ``self_contact=True``. Self-contact is only required for the contact of a body with itself, e.g. of the free surface of the rubber part with itself.
 
 All faces on the outline
 ------------------------
@@ -61,7 +61,7 @@ The boundary region is looked up for the type of the region of the displacement 
 
 The contact search discards all face-pairs which are not able to touch each other:
 
-* faces which share at least one point (neighbours),
+* faces which share at least one point (neighbours), e.g. the faces at a bonded interface of two solid bodies,
 * faces which belong to the same body (unless ``self_contact=True``) and
 * faces whose outward unit normal vectors are not opposed, e.g. faces which are located around a corner (see the argument ``facing``).
 
