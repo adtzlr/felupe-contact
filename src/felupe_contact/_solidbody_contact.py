@@ -157,6 +157,29 @@ def body_labels(cells, npoints, separate=False):
     return labels, labels_primary
 
 
+def own_points(points, interface):
+    """Return the points of a surface without the points of a bonded interface, which
+    are shared by faces of different bodies. All points are returned if all points of
+    the surface are located on the interface.
+
+    Parameters
+    ----------
+    points : ndarray of int
+        The points of a surface.
+    interface : ndarray of int
+        The points which are shared by faces of different bodies.
+
+    Returns
+    -------
+    ndarray of int
+        The points of the surface which are not located on the interface.
+    """
+
+    own = np.setdiff1d(points, interface)
+
+    return own if len(own) > 0 else points
+
+
 def sparse_vector(values, dofs, size, dtype=None):
     """Return a sparse vector, assembled from the vectors of the face-pairs.
 
@@ -577,11 +600,14 @@ class ContactSurfacePair:
         self.body = labels[self.cells_faces[:, 0]]
         self.body_primary = labels_primary[self.cells_faces_primary[:, 0]]
 
-        # faces of different bodies which share points, e.g. the faces at the edge of a
-        # bonded interface. these neighbours are never in contact, like the neighbours
-        # of a face for self-contact
+        # the points which are shared by faces of different bodies, e.g. the points of
+        # a bonded interface. the faces at such an interface are neighbours and never in
+        # contact, like the neighbours of a face for self-contact. the stiffness of
+        # these points contains the stiffness of both bodies, i.e. they are not used to
+        # estimate the stiffness of a surface
         shared = np.intersect1d(self.cells_faces, self.cells_faces_primary)
-        self.shared = bool(np.any(labels[shared] != labels_primary[shared]))
+        self.interface = shared[labels[shared] != labels_primary[shared]]
+        self.shared = len(self.interface) > 0
 
         # the body of each integration point of the secondary surface. the integration
         # points are ordered by their quadrature point first, i.e. point = q * ncells + c
@@ -2427,7 +2453,10 @@ class SolidBodyContact:
     :math:`\bar{a} = A / n_{points}` per point of this surface, see Eq.
     :eq:`contact-penalty`. The softer of both contact surfaces is decisive. This
     estimate scales with :math:`E / h` and hence requires no manual tuning, neither for
-    rubber-to-rubber nor for rubber-to-metal contacts.
+    rubber-to-rubber nor for rubber-to-metal contacts. The points which are shared by
+    faces of different bodies, e.g. at a bonded interface of a rubber part and a metal
+    part, are skipped for the mean stiffness, because their stiffness contains the
+    stiffness of both bodies.
 
     ..  math::
         :label: contact-penalty
@@ -3122,7 +3151,10 @@ class SolidBodyContact:
 
         penalty = []
         for points, area in surfaces:
-            stiffness = np.abs(diagonal[pair.dof[points].ravel()]).mean()
+            # the points of a bonded interface carry the stiffness of both bodies, e.g.
+            # of a rubber part and of a metal part, i.e. they are skipped
+            selected = own_points(points, pair.interface)
+            stiffness = np.abs(diagonal[pair.dof[selected].ravel()]).mean()
             penalty.append(stiffness * len(points) / area)
 
         self.penalty = self.penalty_scale * min(penalty)

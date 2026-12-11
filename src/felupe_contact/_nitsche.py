@@ -13,7 +13,7 @@ from felupe import (
 from felupe.math import det
 
 from ._element import face_element
-from ._solidbody_contact import SolidBodyContact, contiguous
+from ._solidbody_contact import SolidBodyContact, contiguous, own_points
 
 
 def select(arrays, mask):
@@ -1020,6 +1020,12 @@ class SolidBodyContactNitsche(SolidBodyContact):
             np.unique(np.sort(f.region.mesh.cells_faces, axis=1), axis=0)
             for f in [self.field, self.field_primary]
         ]
+
+        # the coincident faces of a bonded interface belong to different bodies. they
+        # are neighbours and never in contact, i.e. they are not shared faces
+        interface = self.pairs[0].interface
+        faces = [f[~np.all(np.isin(f, interface), axis=1)] for f in faces]
+
         unique = len(np.unique(np.concatenate(faces), axis=0))
         shared = len(faces[0]) + len(faces[1]) - unique
 
@@ -1145,7 +1151,10 @@ class SolidBodyContactNitsche(SolidBodyContact):
         for label in np.unique(body):
             selected = body == label
             points = np.unique(faces[selected])
-            mean = diagonal[pair.dof[points].ravel()].mean()
+
+            # the points of a bonded interface carry the stiffness of both bodies
+            own = own_points(points, pair.interface)
+            mean = diagonal[pair.dof[own].ravel()].mean()
             stiffness[label] = mean * len(points) / area[selected].sum()
 
         if not np.all(stiffness[body] > 0):
