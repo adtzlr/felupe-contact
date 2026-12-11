@@ -6,7 +6,7 @@ import felupe as fem
 import numpy as np
 import pytest
 
-from felupe_contact import SolidBodyContact
+from felupe_contact import SolidBodyContact, SolidBodyContactNitsche
 from felupe_contact._boundary import (
     BOUNDARY_REGIONS,
     boundary_region,
@@ -213,7 +213,7 @@ def test_mixed_field_container():
     assert contact.results.npoints_in_contact == 32
 
 
-def bonded_rubber_metal(solve=True, **kwargs):
+def bonded_rubber_metal(solve=True, cls=SolidBodyContact, **kwargs):
     """Compress a rubber block which is bonded to a metal plate on the left half of its
     bottom face (plane strain). Both solid bodies share the points of the bonded
     interface. A wedge-shaped gap opens between the free bottom face of the rubber and
@@ -236,7 +236,7 @@ def bonded_rubber_metal(solve=True, **kwargs):
         solids.append(fem.SolidBody(umat, f))
 
     steel, rubber = solids
-    contact = SolidBodyContact(rubber, steel, **kwargs)
+    contact = cls(rubber, steel, **kwargs)
 
     if not solve:
         return contact, None
@@ -276,7 +276,7 @@ def test_bonded_solid_bodies_are_different_bodies():
     assert contact.results.npoints_in_contact > 0
     assert np.all(kinematics["points"][0] > 0.5)
     assert np.all(kinematics["points"][1] < 0.31)
-    assert -1e-3 < contact.results.gap[0].min() < 0
+    assert -0.02 * contact.size < contact.results.gap[0].min() < 0
 
     # equal to the contact of the connected body with self-contact, i.e. the bonded
     # solid bodies were a single body before
@@ -302,6 +302,69 @@ def test_bonded_solid_bodies_with_two_passes():
     # the undeformed configuration
     contact.assemble.vector()
     assert contact.results.npoints_in_contact == 0
+
+    # both passes converge and the force is close to the force of a single pass (#23)
+    contact, force = bonded_rubber_metal(two_pass=True)
+    reference, reference_force = bonded_rubber_metal()
+
+    assert contact.results.npoints_in_contact > 0
+    assert all(gap is not None for gap in contact.results.gap)
+    assert np.allclose(force, reference_force, rtol=1e-2)
+
+
+def test_penalty_skips_the_bonded_interface():
+    """The points of a bonded interface carry the stiffness of both solid bodies. They
+    are skipped by the estimate of the penalty stiffness, i.e. the penalty stiffness is
+    estimated from the stiffness of the rubber and not from the stiffness of the metal
+    (#23)."""
+
+    contact, force = bonded_rubber_metal(solve=False)
+    pair = contact.pairs[0]
+
+    # the points of the bonded interface are located on the bottom face of the rubber
+    x = contact.field.region.mesh.points[pair.interface]
+    assert len(pair.interface) == 6
+    assert np.allclose(x[:, 1], 0.3) and np.all(x[:, 0] <= 0.5)
+
+    penalty = contact.update_penalty()
+
+    # the estimate of the rubber surface without the points of the interface
+    diagonal = np.abs(contact._diagonal())
+    own = np.setdiff1d(pair.points, pair.interface)
+    expected = diagonal[pair.dof[own].ravel()].mean() * len(pair.points) / pair.area
+    assert np.isclose(penalty, contact.penalty_scale * expected)
+
+    # the penalty stiffness is estimated from the softer body, i.e. from the rubber
+    metal = np.setdiff1d(pair.points_primary, pair.interface)
+    stiff = diagonal[pair.dof[metal].ravel()].mean() * len(metal) / pair.area_primary
+    assert stiff > 10 * expected
+
+    # the stiff metal at the points of the interface would increase the estimate
+    included = diagonal[pair.dof[pair.points].ravel()].mean()
+    assert included * len(pair.points) / pair.area > 5 * expected
+
+
+def test_nitsche_stiffness_skips_the_bonded_interface():
+    """The stiffness of the bodies of a Nitsche contact skips the points of a bonded
+    interface, i.e. the weights of both passes are dominated by the soft rubber and
+    the bonded rubber-metal part converges (#23)."""
+
+    # the coincident faces of the bonded interface are not shared faces of the contact
+    # surfaces, i.e. no warning is raised
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        contact, force = bonded_rubber_metal(cls=SolidBodyContactNitsche)
+
+    pair = contact.pairs[0]
+    assert len(contact.pairs) == 2
+
+    rubber, metal = contact.stiffness[[pair.body[0], pair.body_primary[0]]]
+    assert metal > 30 * rubber
+    assert np.isclose(contact.penalty, contact.penalty_scale * rubber)
+
+    reference, reference_force = bonded_rubber_metal()
+    assert contact.results.npoints_in_contact > 0
+    assert np.allclose(force, reference_force, rtol=1e-2)
 
 
 def test_body_labels_of_disjoint_cells():
