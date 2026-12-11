@@ -627,11 +627,10 @@ def test_cutback(monkeypatch, linesearch):
     cutback = fem.CutbackPlugin()
     plugins = [cutback, fem.LinesearchPlugin()] if linesearch else [cutback]
     # the first iteration moves the upper block rigidly by the whole increment, i.e. it
-    # penetrates the lower block by 0.43. the maximum distance of the contact search
-    # must exceed this penetration, the default (the size of a face) does not
-    contact, values = solve(
-        masked=True, move=-0.45, num=1, plugins=plugins, max_distance=0.5
-    )
+    # penetrates the lower block by 0.43, which is more than the maximum distance (the
+    # size of a face). the contact is detected by the crossing criterion
+    contact, values = solve(masked=True, move=-0.45, num=1, plugins=plugins)
+    assert 0.43 > contact.max_distance
 
     assert contact.results.npoints_in_contact > 0
     assert np.isclose(values[:, 2].min(), -0.45)

@@ -459,11 +459,12 @@ def test_rough_contact_never_slides():
 
 
 def test_frictionless_contact():
-    "A frictionless contact has no tangential tractions and no state variables."
+    """A frictionless contact has no tangential tractions and its state variables are
+    only the deformed coordinates of the last converged increment."""
 
     contact, forces, field = solve(friction=0.0, slide=0.1, num=2)
 
-    assert contact.results.statevars is None
+    assert list(contact.results.statevars) == ["points"]
     assert contact.results.shear == [None]
     assert contact.results.slip == [None]
     assert np.abs(forces[-1, 0] / forces[-1, 2]) < 0.05
