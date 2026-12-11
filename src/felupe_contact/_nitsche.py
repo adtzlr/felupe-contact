@@ -655,7 +655,8 @@ class SolidBodyContactNitsche(SolidBodyContact):
         (default is 0.1).
     self_contact : bool, optional
         Flag to consider face-pairs which belong to the same body of the mesh (default
-        is False).
+        is False). Two different solid bodies are always different bodies, even if they
+        share points, see :class:`~felupe_contact.SolidBodyContact`.
     geometric_stiffness : bool, optional
         Flag to add the geometric part of the contact stiffness matrix (default is
         True). This is required for a quadratic rate of convergence.

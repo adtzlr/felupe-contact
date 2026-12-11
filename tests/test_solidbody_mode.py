@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import warnings
+
 import felupe as fem
 import numpy as np
 import pytest
@@ -10,7 +12,11 @@ from felupe_contact._boundary import (
     boundary_region,
     contact_surface,
 )
-from felupe_contact._solidbody_contact import ContactSurfacePair
+from felupe_contact._solidbody_contact import (
+    ContactSurfacePair,
+    body_labels,
+    disjoint_cells,
+)
 
 
 def two_blocks():
@@ -205,6 +211,144 @@ def test_mixed_field_container():
     compress(field, [solid, contact])
 
     assert contact.results.npoints_in_contact == 32
+
+
+def bonded_rubber_metal(solve=True, **kwargs):
+    """Compress a rubber block which is bonded to a metal plate on the left half of its
+    bottom face (plane strain). Both solid bodies share the points of the bonded
+    interface. A wedge-shaped gap opens between the free bottom face of the rubber and
+    the metal plate on the right half. Return the contact and the force."""
+
+    metal = fem.Rectangle(a=(0, 0), b=(1, 0.3), n=(11, 4))
+    rubber = fem.Rectangle(a=(0, 0.3), b=(1, 0.8), n=(11, 6))
+    free = np.isclose(rubber.points[:, 1], 0.3) & (rubber.points[:, 0] > 0.5)
+    rubber.points[free, 1] += 0.03 * (rubber.points[free, 0] - 0.5) / 0.5
+
+    container = fem.MeshContainer([metal, rubber], merge=True)
+    mesh = container.stack()
+    field = fem.FieldContainer([fem.FieldPlaneStrain(fem.RegionQuad(mesh), dim=2)])
+
+    solids = []
+    umats = [fem.LinearElasticLargeStrain(E=1e3, nu=0.3), fem.NeoHooke(mu=1, bulk=50)]
+    for m, umat in zip(container.meshes, umats):
+        f = fem.FieldContainer([fem.FieldPlaneStrain(fem.RegionQuad(m), dim=2)])
+        f.link(field)
+        solids.append(fem.SolidBody(umat, f))
+
+    steel, rubber = solids
+    contact = SolidBodyContact(rubber, steel, **kwargs)
+
+    if not solve:
+        return contact, None
+
+    boundaries = {
+        "fixed": fem.Boundary(field[0], fy=0.0),
+        "top": fem.Boundary(field[0], fy=0.8, skip=(0, 1)),
+        "move": fem.Boundary(field[0], fy=0.8, skip=(1, 0)),
+    }
+    step = fem.Step(
+        items=[steel, rubber, contact],
+        ramp={boundaries["move"]: fem.math.linsteps([0, -0.1], num=10)},
+        boundaries=boundaries,
+    )
+    job = fem.CharacteristicCurve(steps=[step], boundary=boundaries["move"])
+    job.evaluate(x0=field, verbose=0)
+
+    return contact, job.y[-1]
+
+
+def test_bonded_solid_bodies_are_different_bodies():
+    """Two solid bodies which share points, e.g. a rubber block which is bonded to a
+    metal plate, are different bodies. The free surface of the rubber touches the metal
+    plate without self-contact, the faces at the bonded interface are skipped."""
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        contact, force = bonded_rubber_metal()
+
+    pair = contact.pairs[0]
+    assert len(np.unique(pair.body)) == len(np.unique(pair.body_primary)) == 1
+    assert pair.body[0] != pair.body_primary[0]
+    assert pair.shared
+
+    # only the integration points of the free bottom face of the rubber are in contact
+    kinematics = contact._kinematics[0]
+    assert contact.results.npoints_in_contact > 0
+    assert np.all(kinematics["points"][0] > 0.5)
+    assert np.all(kinematics["points"][1] < 0.31)
+    assert -1e-3 < contact.results.gap[0].min() < 0
+
+    # equal to the contact of the connected body with self-contact, i.e. the bonded
+    # solid bodies were a single body before
+    reference, reference_force = bonded_rubber_metal(self_contact=True)
+    assert reference.results.npoints_in_contact == contact.results.npoints_in_contact
+    assert np.allclose(reference_force, force)
+
+
+def test_bonded_solid_bodies_with_two_passes():
+    """The labels of the bodies are shared by both passes, with exchanged roles of the
+    surfaces."""
+
+    contact, force = bonded_rubber_metal(solve=False, two_pass=True)
+    first, second = contact.pairs
+
+    assert np.array_equal(first.labels[0], second.labels[1])
+    assert np.array_equal(first.labels[1], second.labels[0])
+    assert np.array_equal(first.body, second.body_primary)
+    assert np.array_equal(first.body_primary, second.body)
+    assert first.shared and second.shared
+
+    # the coincident faces of the bonded interface are neighbours, i.e. no contact in
+    # the undeformed configuration
+    contact.assemble.vector()
+    assert contact.results.npoints_in_contact == 0
+
+
+def test_body_labels_of_disjoint_cells():
+    """The cells of two solid bodies without a common cell are labelled separately, also
+    if they share points. Otherwise, the bodies are the connected bodies."""
+
+    container = fem.MeshContainer(
+        [fem.Rectangle(n=3), fem.Rectangle(a=(1, 0), b=(2, 1), n=3)], merge=True
+    )
+    mesh = container.stack()
+    cells = [m.cells for m in container.meshes]
+
+    assert disjoint_cells(*cells)
+    assert not disjoint_cells(cells[0], cells[0])
+    assert not disjoint_cells(cells[0], cells[0][:, ::-1].copy())
+    assert not disjoint_cells(mesh.cells, cells[1])
+    assert disjoint_cells(cells[0], np.zeros((0, 3), dtype=int))
+
+    # connected by the shared points
+    labels, labels_primary = body_labels(cells, mesh.npoints)
+    assert labels is labels_primary
+    assert len(np.unique(labels[mesh.cells])) == 1
+
+    labels, labels_primary = body_labels(cells, mesh.npoints, separate=True)
+    assert len(np.unique(labels[cells[0]])) == 1
+    assert len(np.unique(labels_primary[cells[1]])) == 1
+    assert labels[cells[0]][0, 0] != labels_primary[cells[1]][0, 0]
+
+
+def test_sub_meshes_of_a_body_are_a_single_body():
+    """Two solid bodies with a common cell are not labelled separately, i.e. a solid body
+    on a part of the mesh of another solid body belongs to the same body."""
+
+    mesh = two_blocks().stack()
+    field, solid = solid_body(fem.RegionHexahedron(mesh))
+
+    lower = fem.Mesh(mesh.points, mesh.cells[:36], mesh.cell_type)
+    region = fem.RegionHexahedron(lower)
+    part = fem.FieldContainer([fem.Field(region, dim=3)])
+    part.link(field)
+    other = fem.SolidBody(umat=fem.NeoHooke(mu=1.0, bulk=50.0), field=part)
+
+    contact = SolidBodyContact(solid, other)
+    pair = contact.pairs[0]
+
+    assert not pair.shared
+    assert pair.labels[0] is pair.labels[1]
 
 
 def test_a_body_with_a_cavity_is_a_single_body():
