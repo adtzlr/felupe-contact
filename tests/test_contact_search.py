@@ -276,6 +276,97 @@ def test_previous_face_is_a_candidate():
     assert np.allclose(result["gap"], -0.05)
 
 
+def test_crossing_criterion():
+    """An integration point which penetrates deeper than the maximum distance is in
+    contact, if it crossed the face since the last converged state. An integration point
+    which was already located behind the face in the last converged state is not."""
+
+    mesh = two_blocks()
+    field = fem.FieldContainer([fem.Field(fem.RegionHexahedronBoundary(mesh), dim=3)])
+    secondary = fem.FieldContainer(
+        [fem.Field(fem.RegionHexahedronBoundary(mesh, mask=mesh.z > 1.01), dim=3)]
+    )
+    primary = fem.FieldContainer(
+        [fem.Field(fem.RegionHexahedronBoundary(mesh, mask=mesh.z < 1.01), dim=3)]
+    )
+    contact = SolidBodyContact(secondary, primary, penalty=1.0, max_distance=0.1)
+    pair = contact.pairs[0]
+
+    # the upper block is moved rigidly by 0.3, i.e. it penetrates the lower block by
+    # 0.28, which is more than the maximum distance
+    x = mesh.points.copy()
+    x[mesh.z > 1.01, 2] -= 0.3
+
+    def evaluate(x_converged):
+        pair.face[:] = -1
+        return pair.kinematics(
+            x=x,
+            max_distance=contact.max_distance,
+            candidates=contact.candidates,
+            tolerance=contact.tolerance,
+            facing=contact.facing,
+            self_contact=False,
+            x_converged=x_converged,
+        )
+
+    # without the last converged state, the penetration is limited by the maximum
+    # distance
+    assert evaluate(None) is None
+
+    # the integration points of the bottom face of the upper block crossed the top
+    # face of the lower block since the last converged state
+    crossed = evaluate(mesh.points)
+    assert len(crossed["point"]) == 3 * 3 * 4  # bottom faces x integration points
+    assert np.allclose(crossed["gap"], -0.28)
+    assert np.allclose(crossed["normal"][2], 1.0)
+
+    # the integration points were already located behind the faces in the last
+    # converged state
+    assert evaluate(x) is None
+
+    # unchanged without the motion of the points within the increment
+    x = mesh.points.copy()
+    x[mesh.z > 1.01, 2] -= 0.05
+    assert np.allclose(evaluate(None)["gap"], evaluate(x)["gap"])
+
+
+def test_thin_layers_are_not_penetrated():
+    """The free outer face of a thin layer and the back face of the primary body are
+    opposed. With the crossing criterion, they are not in contact, even for a large
+    increment, which enlarges the maximum penetration of the current state."""
+
+    plate = fem.Rectangle(a=(0, 0), b=(0.3, 2), n=(2, 11))
+    pad = fem.Rectangle(a=(0.32, 0.4), b=(0.62, 1.6), n=(3, 7))
+    mesh = fem.MeshContainer([plate, pad], merge=True).stack()
+
+    def surface(mask):
+        region = fem.RegionQuadBoundary(mesh, mask=mask)
+        return fem.FieldContainer([fem.FieldPlaneStrain(region, dim=2)])
+
+    secondary, primary = surface(mesh.x > 0.31), surface(mesh.x < 0.31)
+    contact = SolidBodyContact(secondary, primary, penalty=1.0)
+    pair = contact.pairs[0]
+
+    # the pad is compressed and pressed on the plate by a large increment
+    x = mesh.points.copy()
+    pad = mesh.x > 0.31
+    x[pad, 0] = 0.3 - 0.01 + (x[pad, 0] - 0.32) * 0.5
+
+    result = pair.kinematics(
+        x=x,
+        max_distance=contact.max_distance,
+        candidates=contact.candidates,
+        tolerance=contact.tolerance,
+        facing=contact.facing,
+        self_contact=False,
+        x_converged=mesh.points,
+    )
+
+    # only the front face of the pad is in contact with the front face of the plate
+    assert np.allclose(result["gap"], -0.01)
+    assert np.allclose(result["normal"][0], 1.0)
+
+
 def test_kinematics_are_contiguous():
     """The arrays of the contact kinematics are C-contiguous, which speeds up the
     assembly of the stiffness matrix."""

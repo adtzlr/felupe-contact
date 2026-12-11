@@ -211,7 +211,7 @@ def test_a_body_with_a_cavity_is_a_single_body():
     """The cells of a solid body identify its connected bodies. The cells of a boundary
     region are disconnected for a body with an enclosed cavity and a wall of more than
     two cells, i.e. the inner surface is detected as another body which penetrates the
-    outer surface."""
+    outer surface (if the maximum distance exceeds the thickness of the wall)."""
 
     n, wall = 11, 3
     mesh = fem.Cube(n=n)
@@ -232,7 +232,7 @@ def test_a_body_with_a_cavity_is_a_single_body():
     # the cells of the boundary region are not sufficient
     boundary = surface(mesh)
     boundary.link(field)
-    reference = SolidBodyContact(boundary, items=[solid])
+    reference = SolidBodyContact(boundary, items=[solid], max_distance=0.5)
     reference.assemble.vector()
 
     assert len(np.unique(reference.pairs[0].body)) == 2

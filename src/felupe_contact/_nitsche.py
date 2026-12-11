@@ -633,9 +633,10 @@ class SolidBodyContactNitsche(SolidBodyContact):
         outline of a mesh, the contact is always evaluated on both surfaces of a
         contact zone (weighted) and this flag has no effect.
     max_distance : float or None, optional
-        The maximum penetration of an integration point of the secondary surface which
-        is considered by the contact search (default is None). If None, five times the
-        characteristic size of the faces of the contact surfaces is used.
+        The maximum penetration of an integration point of the secondary surface in the
+        last converged state which is considered by the contact search (default is
+        None). If None, the characteristic size of the faces of the contact surfaces is
+        used, see :class:`~felupe_contact.SolidBodyContact`.
     max_gap : float or None, optional
         The maximum (positive) gap of an integration point in front of the primary
         surface which is considered by the contact search (default is None). If None,
@@ -998,9 +999,9 @@ class SolidBodyContactNitsche(SolidBodyContact):
 
         # the state variables of the material models at the integration points of the
         # contact surfaces
-        self.results.statevars = {
-            "material": [surface.statevars() for surface in self.surfaces]
-        }
+        self.results.statevars["material"] = [
+            surface.statevars() for surface in self.surfaces
+        ]
         self.results.traction = []
 
         self.stiffness = None
@@ -1248,6 +1249,7 @@ class SolidBodyContactNitsche(SolidBodyContact):
                 self_contact=self.self_contact,
                 workers=-1 if parallel else 1,
                 max_gap=self.max_gap,
+                x_converged=self.results.statevars["points"],
             )
 
             # the stress is evaluated at all integration points of the contact surface,
@@ -1282,7 +1284,7 @@ class SolidBodyContactNitsche(SolidBodyContact):
         self._state = self.results.statevars
         self._time_steps = time_steps
 
-        self.results._statevars = {"material": material}
+        self.results._statevars = {"points": x, "material": material}
 
         self.results.gap = [None if k is None else k["gap"] for k in kinematics]
         self.results.traction = [None if t is None else t["normal"] for t in tractions]

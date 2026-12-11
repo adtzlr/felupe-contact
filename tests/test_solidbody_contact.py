@@ -215,7 +215,56 @@ def test_default_smoothing_and_max_distance():
     contact = SolidBodyContact(secondary, primary, penalty=1.0)
 
     assert contact.smoothing == 1e-2 * contact.size
-    assert contact.max_distance == 5 * contact.size
+    assert contact.max_distance == contact.size
+
+
+def test_default_max_distance_for_thin_bodies():
+    """A rubber pad is pressed on a thin steel plate (plane strain). The free outer face
+    of the pad and the back face of the plate are opposed. A maximum distance of more
+    than their distance detects them as a deeply penetrated face-pair and the
+    Newton-Raphson method does not converge. The default, the size of a face, is
+    smaller than the thickness of both bodies."""
+
+    plate = fem.Rectangle(a=(0, 0), b=(0.3, 2), n=(2, 11))
+    pad = fem.Rectangle(a=(0.32, 0.4), b=(0.62, 1.6), n=(3, 7))
+    fp = fem.FieldContainer([fem.FieldPlaneStrain(fem.RegionQuad(plate), dim=2)])
+    fr = fem.FieldContainer([fem.FieldPlaneStrain(fem.RegionQuad(pad), dim=2)])
+    field = fem.field.merge([fp, fr])
+    steel = fem.SolidBody(fem.LinearElasticLargeStrain(E=1e3, nu=0.3), fp)
+    rubber = fem.SolidBody(fem.NeoHooke(mu=1, bulk=50), fr)
+    contact = SolidBodyContact(rubber, steel)
+
+    x = field.mesh_container.points[:, 0]
+    boundaries = {
+        "fixed": fem.Boundary(field[0], mask=np.isclose(x, 0)),
+        "clamped": fem.Boundary(field[0], mask=np.isclose(x, 0.62), skip=(1, 0)),
+        "move": fem.Boundary(field[0], mask=np.isclose(x, 0.62), skip=(0, 1)),
+    }
+    step = fem.Step(
+        items=[steel, rubber, contact],
+        ramp={boundaries["move"]: fem.math.linsteps([0, -0.15], num=8)},
+        boundaries=boundaries,
+    )
+    fem.Job(steps=[step]).evaluate(x0=field, tol=1e-2, verbose=0)
+
+    gap = np.concatenate(contact.results.gap)
+    assert contact.results.npoints_in_contact == 12
+    assert -0.1 * contact.size < gap.min() < 0
+
+    # five face sizes (the former default) exceed the distance of the outer face of the
+    # pad and the back face of the plate, i.e. these faces are detected as a contact
+    pair = contact.pairs[0]
+    kinematics = pair.kinematics(
+        x=field.region.mesh.points + field[0].values,
+        max_distance=5 * contact.size,
+        candidates=contact.candidates,
+        tolerance=contact.tolerance,
+        facing=contact.facing,
+        self_contact=False,
+    )
+    pair.face[:] = -1
+
+    assert kinematics["gap"].min() < -2 * contact.size
 
 
 def test_repr():
@@ -480,14 +529,14 @@ def test_single_body_with_self_contact():
 
 def test_self_contact_warns_if_max_distance_exceeds_the_thickness():
     """The opposite faces of a body are detected as penetrated ones if the maximum
-    distance exceeds the thickness of the body (here, the default of five face sizes
-    exceeds the edge length of the block)."""
+    distance exceeds the thickness of the body (here, the maximum distance exceeds the
+    edge length of the block)."""
 
     mesh = fem.Cube(a=(0, 0, 0), b=(1, 1, 1), n=(3, 3, 3))
     field, solid = solid_body(mesh)
 
     with pytest.warns(UserWarning, match="self-contact in the undeformed"):
-        contact = SolidBodyContact(solid, self_contact=True)
+        contact = SolidBodyContact(solid, self_contact=True, max_distance=1.5)
 
     # the check doesn't change the state of the contact search
     assert np.all(contact.pairs[0].face == -1)
@@ -577,7 +626,11 @@ def test_cutback(monkeypatch, linesearch):
 
     cutback = fem.CutbackPlugin()
     plugins = [cutback, fem.LinesearchPlugin()] if linesearch else [cutback]
+    # the first iteration moves the upper block rigidly by the whole increment, i.e. it
+    # penetrates the lower block by 0.43, which is more than the maximum distance (the
+    # size of a face). the contact is detected by the crossing criterion
     contact, values = solve(masked=True, move=-0.45, num=1, plugins=plugins)
+    assert 0.43 > contact.max_distance
 
     assert contact.results.npoints_in_contact > 0
     assert np.isclose(values[:, 2].min(), -0.45)

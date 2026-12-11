@@ -934,6 +934,7 @@ class ContactSurfacePair:
         self_contact,
         workers=1,
         max_gap=0.0,
+        x_converged=None,
     ):
         r"""Return the contact kinematics, evaluated at the integration points of the
         faces of the secondary surface.
@@ -965,6 +966,14 @@ class ContactSurfacePair:
             penalty contact only considers penetrating integration points, a Nitsche
             contact also integration points in front of the primary surface, see
             :class:`~felupe_contact.SolidBodyContactNitsche`.
+        x_converged : ndarray of shape (npoints, dim) or None, optional
+            The deformed coordinates of all points of the mesh of the last converged
+            state (default is None). If given, a face-pair is only valid if the
+            integration point was located in front of the face or penetrated it by less
+            than ``max_distance`` in the last converged state (crossing criterion), and
+            the maximum penetration of the current state is enlarged by the relative
+            motion of the points since the last converged state. If None, the maximum
+            penetration is ``max_distance`` and the crossing criterion is not applied.
 
         Returns
         -------
@@ -989,7 +998,46 @@ class ContactSurfacePair:
         3.  The narrow phase projects the integration points on the remaining faces,
             see :func:`closest_point_projection`, and checks the validity of the
             projections.
+
+        A face-pair which is detected as a deeply penetrated one is not necessarily in
+        contact: two opposed faces which are not able to touch, e.g. the free outer face
+        of the secondary body and the back face of the primary body, are always located
+        behind each other. A penetrating integration point must have crossed the face
+        since the last converged state, i.e. its gap :math:`g_n` w.r.t. the face (at
+        the natural element coordinates of the current projection) of the last
+        converged state :math:`\boldsymbol{x}_n` is limited by the maximum distance,
+        see Eq. :eq:`contact-crossing`.
+
+        ..  math::
+            :label: contact-crossing
+
+            g_n > -g_{max}
+
+        Within an increment, the relative normal motion of an integration point and a
+        face is bounded by twice the maximum displacement :math:`\Delta x =
+        \max |\boldsymbol{x} - \boldsymbol{x}_n|` of the points of both contact
+        surfaces since the last converged state. Hence, the maximum penetration of the
+        current state is :math:`g_{max} + 2\ \Delta x`. A large increment, e.g. the
+        first iteration of a displacement-controlled body which moves rigidly by the
+        whole increment, is detected without a large maximum distance, while the
+        opposed faces which are not able to touch are discarded by the crossing
+        criterion.
         """
+
+        # the maximum penetration of the current state. with the deformed coordinates
+        # of the last converged state, it is enlarged by the relative motion of the
+        # integration points and the faces within the increment
+        depth = max_distance
+        points_converged = None
+
+        if x_converged is not None:
+            moved = np.union1d(self.points, self.points_primary)
+            increment = norm(x[moved] - x_converged[moved], axis=1).max(initial=0.0)
+            depth = max_distance + 2 * increment
+
+            self.deformed.values = x_converged
+            points_converged = self.deformed.interpolate().reshape(self.dim, -1)
+            vertices_converged = self.vertices(x_converged, self.cells_faces_primary)
 
         # deformed coordinates of the integration points of the secondary surface
         self.deformed.values = x
@@ -1006,13 +1054,13 @@ class ContactSurfacePair:
         point, face = self.candidates(
             points,
             bounds,
-            max(max_distance, max_gap),
+            max(depth, max_gap),
             candidates,
             self_contact,
             workers,
         )
         point, face = self.discard(
-            point, face, points, bounds, normals, max_distance, facing, max_gap
+            point, face, points, bounds, normals, depth, facing, max_gap
         )
 
         cell = point % self.ncells
@@ -1062,6 +1110,21 @@ class ContactSurfacePair:
         H = metric - gap * curvature
         minimum = (det(H) > 0) & (H[0, 0] > 0)
 
+        # crossing criterion: an integration point must have been located in front of
+        # the face (or penetrated it by less than the maximum distance) in the last
+        # converged state. the face of the last converged state is evaluated at the
+        # natural element coordinates of the current projection
+        crossed = True
+        if points_converged is not None:
+            vertices_face_converged = vertices_converged[..., face]
+            xn = np.einsum("ap,aip->ip", h, vertices_face_converged)
+            an = np.einsum("aJp,aip->Jip", dhdr, vertices_face_converged)
+            normal_converged = unit_normals(an, self.orientation_primary[face])
+            gap_converged = dot(
+                points_converged[:, point] - xn, normal_converged, mode=(1, 1)
+            )
+            crossed = gap_converged > -max_distance
+
         # two faces are only able to touch each other if their outward unit normal
         # vectors are opposed. without this criterion, a face detects another face,
         # which is located around a corner, as a valid contact partner. this occurs if
@@ -1083,8 +1146,9 @@ class ContactSurfacePair:
             & minimum
             & inside
             & opposed
+            & crossed
             & (gap < max_gap)
-            & (gap > -max_distance)
+            & (gap > -depth)
         )
 
         if not np.any(valid):
@@ -2132,13 +2196,24 @@ class SolidBodyContact:
     max_distance : float or None, optional
         The maximum distance between an integration point of the secondary surface and
         a face of the primary surface which is considered by the contact search
-        (default is None). If None, five times the characteristic size of the faces of
-        the contact surfaces is used. This limits the maximum detectable penetration.
-        It must be smaller than the distance between two opposed faces which are not
-        able to touch, e.g. the distance between the top and the bottom face of a body,
-        because such a face-pair is detected as a deeply penetrated one otherwise.
-        Decrease it for a coarse mesh of a small body, where the default is larger than
-        the body itself.
+        (default is None). If None, the characteristic size of the faces of the contact
+        surfaces is used. This is the maximum penetration of an integration point in
+        the last converged state. A penetrating integration point must have been
+        located in front of its face or penetrated it by less than ``max_distance`` in
+        the last converged state (crossing criterion). Within an increment, the maximum
+        penetration is enlarged by the motion of the points since the last converged
+        state, i.e. a large increment is detected, see
+        :meth:`ContactSurfacePair.kinematics()
+        <felupe_contact._solidbody_contact.ContactSurfacePair.kinematics>`. It must be
+        smaller than the distance between two opposed faces which are not able to
+        touch, e.g. the distance between the top and the bottom face of a body or
+        between the free outer face of the secondary body and the back face of the
+        primary body, because such a face-pair is detected as a deeply penetrated one
+        otherwise. The penetration of a converged state is only a small fraction of the
+        size of a face, i.e. the default covers the expected penetrations. Decrease it
+        for a body which is thinner than the size of a face, e.g. a thin layer with one
+        flat cell through its thickness. Increase it only for a small penalty stiffness
+        with large penetrations.
     candidates : int, optional
         The number of candidate faces of the primary surface which are evaluated per
         integration point of the secondary surface (default is 8).
@@ -2333,7 +2408,10 @@ class SolidBodyContact:
     on the centers of the faces of each body (broad phase), cheap and rigorous bounds
     of the faces, which discard most of the candidate face-pairs, and the closest-point
     projection of the remaining face-pairs (narrow phase). The face of the previous
-    evaluation is always a candidate of an integration point (hysteresis).
+    evaluation is always a candidate of an integration point (hysteresis). A
+    penetrating integration point must have crossed its face since the last converged
+    increment (crossing criterion), i.e. opposed faces which are located behind each
+    other are never in contact, while a large increment is detected.
 
     All boundary regions of FElupe are supported: the faces of a boundary region of a
     three-dimensional mesh are (bi-) linear or quadratic quads and the faces of a
@@ -2652,9 +2730,15 @@ class SolidBodyContact:
         if smoothing is None:
             self.smoothing = 1e-2 * self.size
 
+        # the maximum penetration of the last converged state. the penetration of a
+        # converged state is a small fraction of a face, hence a search depth of one
+        # face covers the expected penetrations. a deeper search detects opposed faces
+        # which are not able to touch, e.g. the free outer face of the secondary body
+        # and the back face of the primary body, as deeply penetrated ones. a large
+        # increment is detected by the crossing criterion of the contact search
         self.max_distance = max_distance
         if max_distance is None:
-            self.max_distance = 5 * self.size
+            self.max_distance = 1.0 * self.size
 
         # the tangential penalty stiffness is proportional to the contact pressure,
         # unless a constant tangential penalty stiffness is given
@@ -2673,17 +2757,21 @@ class SolidBodyContact:
         self.results.slip = []
         self.results.npoints_in_contact = 0
 
-        # the state variables of the friction, i.e. the deformed coordinates of the
-        # points of the mesh and the anchors of the integration points of the last
-        # converged increment (no integration point is in contact initially)
+        # the state variables, i.e. the deformed coordinates of the points of the mesh
+        # of the last converged increment (used by the crossing criterion of the
+        # contact search) and the anchors of the integration points of the friction
+        # (no integration point is in contact initially)
+        self.results.statevars = {
+            "points": self.field.region.mesh.points + self.field[0].values,
+        }
+
         if self.friction > 0:
-            self.results.statevars = {
-                "points": self.field.region.mesh.points + self.field[0].values,
-                "face": [np.full(pair.dV.size, -1) for pair in self.pairs],
-                "coordinates": [
-                    np.zeros((pair.dim - 1, pair.dV.size)) for pair in self.pairs
-                ],
-            }
+            self.results.statevars["face"] = [
+                np.full(pair.dV.size, -1) for pair in self.pairs
+            ]
+            self.results.statevars["coordinates"] = [
+                np.zeros((pair.dim - 1, pair.dV.size)) for pair in self.pairs
+            ]
 
         self._kinematics = None
         self._friction = None
@@ -2754,9 +2842,10 @@ class SolidBodyContact:
         is restored, i.e. the contact search of the next attempt doesn't start with the
         faces of the failed attempt.
 
-        The state variables of the friction (the anchors of the integration points and
-        the deformed coordinates of the last converged increment) are only updated
-        after a converged increment. They are included in the checkpoint, because a
+        The state variables (the deformed coordinates of the last converged increment,
+        which are used by the crossing criterion of the contact search, and the anchors
+        of the integration points of the friction) are only updated after a converged
+        increment. They are included in the checkpoint, because a
         cutback restores the last converged increment of the checkpoint, which is not
         necessarily the last converged increment of the Newton-Raphson method.
 
@@ -2974,11 +3063,16 @@ class SolidBodyContact:
                 facing=self.facing,
                 self_contact=self.self_contact,
                 workers=-1 if parallel else 1,
+                x_converged=self.results.statevars["points"],
             )
             for pair in self.pairs
         ]
         self._values = values.copy()
         self._state = self.results.statevars
+
+        # the trial state variables, which are taken as the state variables after a
+        # converged increment (the friction adds its anchors)
+        self.results._statevars = {"points": x}
 
         self.results.gap = [
             None if kin is None else kin["gap"] for kin in self._kinematics
