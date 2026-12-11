@@ -3,6 +3,8 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
 ### Changed
 - Changed the default maximum distance of the contact search (`max_distance`) of `SolidBodyContact` and `SolidBodyContactNitsche` from five times to one times the characteristic size of the faces of the contact surfaces. The former default exceeded the distance of opposed faces which are not able to touch for bodies with only a few cells through their thickness, e.g. the free outer face of a rubber layer and the back face of a thin metal plate. Such a face-pair was detected as a deeply penetrated one and the Newton-Raphson method did not converge (#19).
 - Changed the contact search of `SolidBodyContact` and `SolidBodyContactNitsche`: a penetrating integration point must have crossed its face since the last converged increment, i.e. it must have been located in front of the face or penetrated it by less than `max_distance` (crossing criterion). Within an increment, the maximum penetration is enlarged by twice the maximum displacement of the points of the contact surfaces since the last converged increment. A large increment, e.g. the first iteration of a displacement-controlled body which moves rigidly by the whole increment, is detected without a large `max_distance`, while opposed faces which are not able to touch are discarded. The deformed coordinates of the last converged increment are now always stored in the state variables (`points`), also for a frictionless contact.
