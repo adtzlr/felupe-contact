@@ -3,6 +3,8 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-12
+
 ### Fixed
 - Fixed the estimate of the penalty stiffness of `SolidBodyContact` and of the stiffness of the bodies of `SolidBodyContactNitsche` for items with mixed fields, e.g. a `SolidBody` with `NearlyIncompressible` on `FieldsMixed`. The estimate was based on the diagonal entries of the stiffness matrix of the displacement field, which does not contain the volumetric part of the stiffness of a mixed-field formulation. The penalty stiffness was too small by about the ratio of the shear modulus to the bulk modulus (about 845 times in the example of #26). Now, the dual fields are statically condensed on the degrees of freedom of the points of the contact surfaces, i.e. the diagonal entries of `K_uu - K_ud K_dd^-1 K_du` are used, see the new function `condensed_diagonal()`. With dual fields which are constant per cell, the estimate is equal to the one of `SolidBodyNearlyIncompressible` (#26).
 
