@@ -7,8 +7,8 @@ import numpy as np
 import pytest
 from scipy.sparse import csr_matrix
 
-from felupe_contact import SolidBodyContact
-from felupe_contact._solidbody_contact import ContactSurfacePair
+from felupe_contact import SolidBodyContact, SolidBodyContactNitsche
+from felupe_contact._solidbody_contact import ContactSurfacePair, condensed_diagonal
 
 
 def two_blocks():
@@ -639,3 +639,112 @@ def test_cutback(monkeypatch, linesearch):
     if not linesearch:
         assert sum(cutback.cutbacks) > 0
         assert len(restored) == sum(cutback.cutbacks)
+
+
+def test_penalty_mixed():
+    "The dual fields of mixed items are condensed for the estimated stiffness."
+
+    mesh = two_blocks()
+    region = fem.RegionHexahedron(mesh)
+    umat = fem.NeoHooke(mu=1.0)
+
+    field = fem.FieldContainer([fem.Field(region, dim=3)])
+    solid = fem.SolidBodyNearlyIncompressible(umat, field, bulk=5000.0)
+
+    mixed = fem.FieldsMixed(region, n=3)
+    solid_mixed = fem.SolidBody(fem.NearlyIncompressible(umat, bulk=5000.0), mixed)
+
+    # the dual fields are constant per cell, i.e. the condensed stiffness is equal to
+    # the stiffness of the nearly incompressible solid body
+    penalty = [
+        SolidBodyContact(*surfaces(mesh, masked=False), items=[item]).update_penalty()
+        for item in [solid, solid_mixed]
+    ]
+    assert np.isclose(penalty[1], penalty[0])
+
+    # the volumetric part of the stiffness is not contained in the displacement block
+    displacement = fem.SolidBody(umat, fem.FieldContainer([fem.Field(region, dim=3)]))
+    contact = SolidBodyContact(*surfaces(mesh, masked=False), items=[displacement])
+    assert penalty[1] > 100 * contact.update_penalty()
+
+    # the items of a Nitsche contact may contain a mixed-field solid body
+    stiffness = [
+        SolidBodyContactNitsche(solid, items=[item]).update_stiffness()
+        for item in [solid, solid_mixed]
+    ]
+    np.testing.assert_allclose(stiffness[1], stiffness[0])
+
+
+@pytest.mark.parametrize("kind", ["hexahedron", "mini", "quadratic-tetra"])
+def test_condensed_diagonal(kind):
+    "The condensed diagonal entries are equal to a dense static condensation."
+
+    mesh = fem.Cube(n=3)
+    regions = {
+        "hexahedron": lambda: fem.RegionHexahedron(mesh),
+        "mini": lambda: fem.RegionTetraMINI(mesh.triangulate().add_midpoints_volumes()),
+        "quadratic-tetra": lambda: fem.RegionQuadraticTetra(
+            mesh.triangulate().add_midpoints_edges()
+        ),
+    }
+
+    field = fem.FieldsMixed(regions[kind](), n=3)
+    umat = fem.NearlyIncompressible(fem.NeoHooke(mu=1.0), bulk=5000.0)
+    stiffness = fem.SolidBody(umat, field).assemble.matrix()
+
+    # a dense static condensation of all degrees of freedom of the dual fields
+    ndof = field[0].values.size
+    K = stiffness.toarray()
+    dual = np.flatnonzero(np.any(K[ndof:, ndof:] != 0, axis=1)) + ndof
+    expected = np.diag(
+        K[:ndof, dual] @ np.linalg.solve(K[dual][:, dual], K[dual, :ndof])
+    )
+
+    dof = np.arange(ndof)
+    values = condensed_diagonal(stiffness, ndof, dof)
+    np.testing.assert_allclose(
+        values, expected, rtol=1e-8, atol=1e-8 * abs(expected).max()
+    )
+
+    # the matrix of the dual fields is indefinite, the condensed part is subtracted
+    # and hence the diagonal entries of the condensed stiffness matrix are increased
+    assert np.all(values < 0)
+
+    # chunks of single right-hand sides and a subset of the degrees of freedom
+    subset = dof[::7]
+    chunked = condensed_diagonal(stiffness, ndof, subset, size=1)
+    np.testing.assert_allclose(chunked, values[subset])
+
+
+def test_condensed_diagonal_special_cases():
+    "The diagonal entries are zero without (invertible) dual fields."
+
+    Kuu = np.diag([4.0, 5.0, 6.0])
+    Kud = np.array([[1.0, 0.0], [0.0, 2.0], [1.0, 1.0]])
+    Kdd = np.array([[2.0, 0.0], [0.0, 4.0]])
+    K = np.block([[Kuu, Kud], [Kud.T, Kdd]])
+    dof = np.arange(3)
+
+    expected = np.diag(Kud @ np.linalg.solve(Kdd, Kud.T))
+    np.testing.assert_allclose(condensed_diagonal(csr_matrix(K), 3, dof), expected)
+
+    # a stiffness matrix without dual fields and an empty list of degrees of freedom
+    assert np.all(condensed_diagonal(csr_matrix(Kuu), 3, dof) == 0)
+    assert condensed_diagonal(csr_matrix(K), 3, dof[:0]).size == 0
+
+    # explicitly stored zeros of the dual fields don't count as stiffness
+    Z = csr_matrix(K)
+    Z[3:, 3:] = csr_matrix((2, 2))
+    Z[3, 3] = 0.0
+    assert np.all(condensed_diagonal(Z, 3, dof) == 0)
+
+    # a dual field without stiffness is not condensed
+    K1 = K.copy()
+    K1[4, 4] = 0.0
+    expected = np.diag(Kud[:, :1] @ Kud[:, :1].T / Kdd[0, 0])
+    np.testing.assert_allclose(condensed_diagonal(csr_matrix(K1), 3, dof), expected)
+
+    # a singular matrix of the dual fields is not condensed
+    K2 = K.copy()
+    K2[3:, 3:] = 1.0
+    assert np.all(condensed_diagonal(csr_matrix(K2), 3, dof) == 0)

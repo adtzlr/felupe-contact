@@ -88,6 +88,8 @@ The building blocks of a model with a contact are taken from FElupe.
 
 .. autofunction:: felupe_contact._solidbody_contact.contiguous
 
+.. autofunction:: felupe_contact._solidbody_contact.condensed_diagonal
+
 .. autoclass:: felupe_contact._nitsche.SurfaceStress
    :members:
    :undoc-members:
