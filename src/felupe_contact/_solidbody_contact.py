@@ -11,6 +11,7 @@ from felupe.math import cross, det, dot, dya, inv, norm, transpose
 from felupe.mechanics import Assemble, Results
 from scipy.sparse import coo_matrix, csr_matrix
 from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import splu
 from scipy.spatial import cKDTree
 
 from ._boundary import contact_surface
@@ -178,6 +179,87 @@ def own_points(points, interface):
     own = np.setdiff1d(points, interface)
 
     return own if len(own) > 0 else points
+
+
+def condensed_diagonal(stiffness, ndof, dof, size=2**22):
+    r"""Return the diagonal entries of the condensed part of a stiffness matrix with
+    mixed fields, given for some of the degrees of freedom of the displacement field.
+
+    Parameters
+    ----------
+    stiffness : sparse matrix of shape (n, n)
+        The stiffness matrix of an item. The first ``ndof`` degrees of freedom belong
+        to the displacement field, the others to the dual fields of a mixed-field
+        formulation, e.g. the pressure and the volume ratio.
+    ndof : int
+        The number of degrees of freedom of the displacement field.
+    dof : ndarray of int
+        The degrees of freedom of the displacement field for which the diagonal
+        entries are evaluated.
+    size : int, optional
+        The maximum number of entries of a dense block of right-hand sides, which are
+        solved together (default is ``2**22``).
+
+    Returns
+    -------
+    ndarray of shape (len(dof),)
+        The diagonal entries of :math:`\boldsymbol{K}_{ud}\ \boldsymbol{K}_{dd}^{-1}\
+        \boldsymbol{K}_{du}`. These are zero for a stiffness matrix without dual fields
+        or with a singular matrix of the dual fields.
+
+    Notes
+    -----
+    For a mixed-field formulation, e.g. :class:`~felupe.NearlyIncompressible` on
+    :class:`~felupe.FieldsMixed`, the volumetric part of the strain energy is only
+    coupled through the dual fields and hence it is not contained in the stiffness
+    matrix :math:`\boldsymbol{K}_{uu}` of the displacement field. The diagonal entries
+    of the statically condensed stiffness matrix are given in Eq.
+    :eq:`condensed-diagonal`. The degrees of freedom of the dual fields without a
+    (non-zero) stiffness are not condensed.
+
+    ..  math::
+        :label: condensed-diagonal
+
+        \operatorname{diag}\left(
+            \boldsymbol{K}_{uu} - \boldsymbol{K}_{ud}\ \boldsymbol{K}_{dd}^{-1}\
+            \boldsymbol{K}_{du}
+        \right)
+    """
+
+    dof = np.asarray(dof).ravel()
+    values = np.zeros(len(dof))
+
+    if stiffness.shape[0] <= ndof or len(dof) == 0:
+        return values
+
+    stiffness = csr_matrix(stiffness)
+
+    # the degrees of freedom of the dual fields with stored (non-zero) stiffness
+    Kdd = csr_matrix(stiffness[ndof:, ndof:])
+    Kdd.eliminate_zeros()
+    dual = np.flatnonzero(np.diff(Kdd.indptr))
+
+    if len(dual) == 0:
+        return values
+
+    Kdd = Kdd[dual][:, dual].tocsc()
+    Kud = csr_matrix(stiffness[dof][:, ndof + dual])
+    Kdu = stiffness[ndof + dual][:, dof].tocsc()
+
+    try:
+        lu = splu(Kdd)
+    except RuntimeError:
+        # a singular matrix of the dual fields is not condensed
+        return values
+
+    chunk = max(1, size // len(dual))
+
+    for start in range(0, len(dof), chunk):
+        end = min(start + chunk, len(dof))
+        X = lu.solve(Kdu[:, start:end].toarray())
+        values[start:end] = np.asarray(Kud[start:end].multiply(X.T).sum(axis=1)).ravel()
+
+    return values
 
 
 def sparse_vector(values, dofs, size, dtype=None):
@@ -2456,7 +2538,12 @@ class SolidBodyContact:
     rubber-to-rubber nor for rubber-to-metal contacts. The points which are shared by
     faces of different bodies, e.g. at a bonded interface of a rubber part and a metal
     part, are skipped for the mean stiffness, because their stiffness contains the
-    stiffness of both bodies.
+    stiffness of both bodies. For items with mixed fields, e.g. a
+    :class:`~felupe.SolidBody` with :class:`~felupe.NearlyIncompressible` on
+    :class:`~felupe.FieldsMixed`, the diagonal entries of the statically condensed
+    stiffness matrices are used, see
+    :func:`~felupe_contact._solidbody_contact.condensed_diagonal`. Otherwise, the
+    volumetric part of the stiffness would be missing.
 
     ..  math::
         :label: contact-penalty
@@ -3163,10 +3250,17 @@ class SolidBodyContact:
 
     def _diagonal(self):
         """Return the sum of the diagonal entries of the stiffness matrices of the
-        items, given for the degrees of freedom of the mesh of the contact surfaces."""
+        items, given for the degrees of freedom of the mesh of the contact surfaces. The
+        dual fields of items with mixed fields are condensed on the points of the
+        contact surfaces, see :func:`condensed_diagonal`."""
 
-        ndof = self.pairs[0].ndof
+        pair = self.pairs[0]
+        ndof = pair.ndof
         diagonal = np.zeros(ndof)
+
+        # the degrees of freedom of the points of the contact surfaces
+        points = np.union1d(pair.points, pair.points_primary)
+        dof = pair.dof[points].ravel()
 
         for item in self.items:
             stiffness = item.results.stiffness
@@ -3180,6 +3274,11 @@ class SolidBodyContact:
             values = stiffness.diagonal()
             size = min(len(values), ndof)
             diagonal[:size] += values[:size]
+
+            # the dual fields of a mixed-field formulation are condensed, i.e. the
+            # volumetric part of the stiffness is included for a nearly incompressible
+            # material on mixed fields
+            diagonal[dof] -= condensed_diagonal(stiffness, ndof, dof)
 
         return diagonal
 
