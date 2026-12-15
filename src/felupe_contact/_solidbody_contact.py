@@ -532,7 +532,8 @@ class ContactSurfacePair:
     field_primary : FieldContainer
         A field container with a displacement field, created on a boundary region. The
         integration points of the secondary surface are projected on the faces of this
-        primary surface.
+        primary surface. The meshes of both boundary regions may be of different cell
+        types, but they must be of the same dimension.
     weight : float, optional
         A scale factor for the contributions of this surface pair (default is 1.0).
     cells : list of ndarray of shape (ncells, npoints_per_cell) or None, optional
@@ -592,10 +593,14 @@ class ContactSurfacePair:
                 f"{self.dim}d mesh."
             )
 
-        if region_primary.mesh.cell_type != region.mesh.cell_type:
+        # the faces of both contact surfaces may be of different cell types, e.g. the
+        # quads of a mesh of hexahedrons and the triangles of a mesh of tetrahedrons,
+        # because the element formulations of the faces of both surfaces are evaluated
+        # independently. only the dimension of both meshes must be equal
+        if region_primary.mesh.dim != self.dim:
             raise TypeError(
-                "The cell types of the meshes of both boundary regions must be equal, "
-                f"got {region.mesh.cell_type} and {region_primary.mesh.cell_type}."
+                "The meshes of both boundary regions must be of the same dimension, "
+                f"got {self.dim}d and {region_primary.mesh.dim}d."
             )
 
         # in 2d, the out-of-plane behaviour must be defined by the type of the field
@@ -2384,7 +2389,8 @@ class SolidBodyContact:
         the secondary surface are projected on the faces of this surface. If None, the
         secondary surface (or the faces within ``mask_primary`` of the same solid body)
         is used as primary surface, i.e. all bodies of the mesh are able to touch each
-        other.
+        other. The meshes of both surfaces may be of different cell types (of the same
+        dimension), e.g. hexahedrons and tetrahedrons.
     items : list of SolidBody or None, optional
         A list of items which are used to estimate the penalty stiffness (default is
         None). If None, the given solid bodies are used. If neither solid bodies nor

@@ -7,7 +7,7 @@ A contact surface is a field container with a displacement field, which is creat
 
 One mesh for all bodies
 -----------------------
-The contact couples the degrees of freedom of the bodies which are in contact. Hence, the boundary regions have to be created on a mesh with the same points as the mesh of the solid bodies. Multiple bodies are meshed individually and are stacked to a single mesh. The cell types of both boundary regions have to be equal.
+The contact couples the degrees of freedom of the bodies which are in contact. Hence, the boundary regions have to be created on a mesh with the same points as the mesh of the solid bodies. Multiple bodies are meshed individually and are stacked to a single mesh. The bodies may also be meshed with different cell types, see :ref:`Different cell types <how-to-surfaces-cell-types>`.
 
 ..  pyvista-plot::
     :context:
@@ -188,3 +188,50 @@ Here, the softer upper block is the secondary surface. The boundary conditions a
     ...     "Principal Values of Cauchy Stress",
     ...     plotter=solids[0].plot("Principal Values of Cauchy Stress", opacity=0.3),
     ... ).show()
+
+.. _how-to-surfaces-cell-types:
+
+Different cell types
+--------------------
+The contact surfaces of a :class:`~felupe_contact.SolidBodyContact` may be of different cell types, e.g. the quads of a mesh of hexahedrons and the triangles of a mesh of tetrahedrons, or a linear and a quadratic mesh. Only the dimension of both meshes has to be equal. The meshes of different cell types are not stacked to a single mesh. Instead, each solid body is created on its own region and the fields of the solid bodies are merged by :func:`~felupe.field.merge`.
+
+..  pyvista-plot::
+    :context:
+
+    >>> regions = [fem.RegionHexahedron(bottom), fem.RegionTetra(top.triangulate())]
+    >>> fields = [fem.FieldContainer([fem.Field(r, dim=3)]) for r in regions]
+    >>> field = fem.field.merge(fields)
+    >>>
+    >>> solids = [
+    ...     fem.SolidBody(umat=fem.NeoHooke(mu=5.0, bulk=250.0), field=fields[0]),
+    ...     fem.SolidBody(umat=fem.NeoHooke(mu=1.0, bulk=50.0), field=fields[1]),
+    ... ]
+    >>> contact = SolidBodyContact(solids[1], solids[0])
+    >>>
+    >>> [type(f.region).__name__ for f in [contact.field, contact.field_primary]]
+    ['RegionTetraBoundary', 'RegionHexahedronBoundary']
+
+The boundary conditions are created on the merged field container, which is also the initial field of the job (``x0``).
+
+..  pyvista-plot::
+    :context:
+
+    >>> boundaries = {
+    ...     "fixed": fem.Boundary(field[0], fz=0.0),
+    ...     "clamped": fem.Boundary(field[0], fz=1.62, skip=(0, 0, 1)),
+    ...     "move": fem.Boundary(field[0], fz=1.62, skip=(1, 1, 0)),
+    ... }
+    >>> step = fem.Step(
+    ...     items=[*solids, contact],
+    ...     ramp={boundaries["move"]: fem.math.linsteps([0, -0.3], num=3)},
+    ...     boundaries=boundaries,
+    ... )
+    >>> job = fem.Job(steps=[step]).evaluate(x0=field, verbose=0)
+
+..  hint::
+
+    The penalty stiffness is estimated for each contact surface on its own, see :ref:`how-to-convergence`. If the Newton-Raphson method doesn't converge for faces of different sizes or shapes, e.g. a coarse mesh of hexahedrons in contact with a fine mesh of quadratic tetrahedrons, decrease ``penalty_scale``.
+
+..  note::
+
+    A :class:`~felupe_contact.SolidBodyContactNitsche` requires contact surfaces of the same cell type.

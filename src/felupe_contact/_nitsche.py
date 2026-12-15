@@ -606,7 +606,8 @@ class SolidBodyContactNitsche(SolidBodyContact):
     solid_primary : SolidBody or SolidBodyNearlyIncompressible or None, optional
         The solid body of the primary surface (default is None). If None, the secondary
         surface (or the faces within ``mask_primary`` of the same solid body) is used as
-        primary surface, i.e. all bodies of the mesh are able to touch each other.
+        primary surface, i.e. all bodies of the mesh are able to touch each other. The
+        meshes of both solid bodies must be of the same cell type.
     items : list of SolidBody or None, optional
         A list of items which are used to estimate the stiffness of the bodies, i.e.
         the Nitsche parameter and the weights of the contact tractions (default is
@@ -962,6 +963,18 @@ class SolidBodyContactNitsche(SolidBodyContact):
             mask=mask,
             mask_primary=mask_primary,
         )
+
+        # the stress tensors are evaluated on the cells of the bodies and the faces of
+        # both contact surfaces are compared, i.e. both contact surfaces require the
+        # same cell type (in contrast to the penalty contact)
+        cell_types = [f.region.mesh.cell_type for f in [self.field, self.field_primary]]
+
+        if cell_types[0] != cell_types[1]:
+            raise TypeError(
+                "The cell types of the meshes of both boundary regions must be equal "
+                f"for a Nitsche contact, got {cell_types[0]} and {cell_types[1]}. Use "
+                "a `SolidBodyContact` for contact surfaces of different cell types."
+            )
 
         # a contact surface which is also the primary surface is evaluated on both
         # surfaces of a contact zone, i.e. a second pass would count the contact

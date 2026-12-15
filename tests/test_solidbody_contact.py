@@ -438,21 +438,18 @@ def test_requires_equal_field_types():
         SolidBodyContact(plane, axi, penalty=1.0)
 
 
-def test_requires_equal_cell_types():
-    "The meshes of both boundary regions must be of the same cell type."
+def test_requires_equal_dimensions():
+    "The meshes of both boundary regions must be of the same dimension."
 
-    mesh = fem.Rectangle(n=3)
-    quadratic = fem.mesh.convert(mesh, order=2, calc_midfaces=True)
-
-    linear = fem.FieldContainer(
-        [fem.FieldPlaneStrain(fem.RegionQuadBoundary(mesh), dim=2)]
+    plane = fem.FieldContainer(
+        [fem.FieldPlaneStrain(fem.RegionQuadBoundary(fem.Rectangle(n=3)), dim=2)]
     )
-    biquadratic = fem.FieldContainer(
-        [fem.FieldPlaneStrain(fem.RegionBiQuadraticQuadBoundary(quadratic), dim=2)]
+    solid = fem.FieldContainer(
+        [fem.Field(fem.RegionHexahedronBoundary(fem.Cube(n=3)), dim=3)]
     )
 
-    with pytest.raises(TypeError, match="cell types"):
-        SolidBodyContact(linear, biquadratic, penalty=1.0)
+    with pytest.raises(TypeError, match="same dimension"):
+        SolidBodyContact(plane, solid, penalty=1.0)
 
 
 def test_warns_for_a_single_body():
