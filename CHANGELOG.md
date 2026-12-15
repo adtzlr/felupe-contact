@@ -3,6 +3,8 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
 ### Added
 - Added the support of the boundary regions of triangles and tetrahedrons of FElupe v12.5 for `SolidBodyContact` and `SolidBodyContactNitsche`, with linear and quadratic shape functions: `RegionTriangleBoundary`, `RegionQuadraticTriangleBoundary`, `RegionTetraBoundary` and `RegionQuadraticTetraBoundary`. The contact surfaces of a solid body on a `RegionTriangle`, `RegionQuadraticTriangle`, `RegionTetra` or `RegionQuadraticTetra` are created on these boundary regions. The faces of a boundary region of tetrahedrons are (linear or quadratic) triangles, the faces of a boundary region of triangles are (linear or quadratic) lines.
 - Added the reference domain of a face to `BatchedElement`: the unit triangle for the faces of tetrahedrons and the range `[-1, 1]` for all other faces, see the new attributes `simplex` and `center` and the new methods `samples()`, `inside()` and `clip()`. The contact search (the initial guess and the range of the closest-point projection, the valid projections and the bounds of the faces) and the friction (the relocation of the anchors) are evaluated on the reference domain of the faces. The control points of a triangle are the control points of a triangular Bézier patch.
