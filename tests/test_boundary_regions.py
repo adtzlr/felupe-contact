@@ -482,3 +482,161 @@ def test_compression_of_simplex_meshes(cell_region, convert, field_type, contact
     # the reaction force of the moved face is compressive
     force = solid.assemble.vector(field).toarray().reshape(-1, dim)
     assert force[boundaries["move"].points, axis].sum() < 0
+
+
+# the regions of the bodies with different cell types and the keyword arguments which
+# convert a linear mesh into the mesh of the region
+MIXED_REGIONS = {
+    "quad": (fem.RegionQuad, {}),
+    "quad8": (fem.RegionQuadraticQuad, dict(order=2, calc_midfaces=False)),
+    "triangle": (fem.RegionTriangle, dict(triangulate=True)),
+    "triangle6": (
+        fem.RegionQuadraticTriangle,
+        dict(triangulate=True, midpoints=True),
+    ),
+    "hexahedron": (fem.RegionHexahedron, {}),
+    "hexahedron20": (
+        fem.RegionQuadraticHexahedron,
+        dict(order=2, calc_midfaces=False, calc_midvolumes=False),
+    ),
+    "tetra": (fem.RegionTetra, dict(triangulate=True)),
+    "tetra10": (fem.RegionQuadraticTetra, dict(triangulate=True, midpoints=True)),
+}
+
+# the cell types of the lower and of the upper block
+MIXED_PAIRS = [
+    ("hexahedron", "tetra"),
+    ("tetra10", "hexahedron"),
+    ("hexahedron20", "tetra10"),
+    ("quad", "triangle"),
+    ("quad8", "triangle6"),
+    ("triangle", "quad8"),
+]
+
+
+def mixed_bodies(lower, upper, mu=(5.0, 1.0)):
+    """Return the merged field and the solid bodies of a block which is placed on top
+    of a bigger block, with an initial gap of 0.02 between both blocks. The blocks are
+    meshed with different cell types, i.e. both blocks have their own region and their
+    fields are merged into a top-level field container."""
+
+    dim = 3 if lower.startswith(("hexahedron", "tetra")) else 2
+    field_type = fem.Field if dim == 3 else fem.FieldPlaneStrain
+
+    a, b = (0.0,) * dim, (1.0,) * dim
+    c, d = (0.15,) * (dim - 1) + (1.02,), (0.85,) * (dim - 1) + (1.62,)
+    n = (4,) * (dim - 1) + (3,)
+
+    fields = []
+    for kind, (p, q) in zip([lower, upper], [(a, b), (c, d)]):
+        cell_region, convert = MIXED_REGIONS[kind]
+        mesh = convert_mesh(rectangle(p, q, n, dim - 1), convert)
+        fields.append(fem.FieldContainer([field_type(cell_region(mesh), dim=dim)]))
+
+    field = fem.field.merge(fields)
+    solids = [
+        fem.SolidBody(umat=fem.NeoHooke(mu=m, bulk=50.0 * m), field=f)
+        for f, m in zip(fields, mu)
+    ]
+
+    return field, solids
+
+
+@pytest.mark.parametrize("two_pass", [False, True])
+@pytest.mark.parametrize("lower, upper", MIXED_PAIRS)
+def test_stiffness_is_the_tangent_for_different_cell_types(lower, upper, two_pass):
+    """The contact surfaces of a penalty contact may be of different cell types. The
+    contact stiffness matrix is the tangent of the contact force vector."""
+
+    field, solids = mixed_bodies(lower, upper)
+    contact = SolidBodyContact(
+        solids[1], solids[0], penalty=100.0, max_distance=0.4, two_pass=two_pass
+    )
+
+    pair = contact.pairs[0]
+    assert pair.field.region.mesh.cell_type == upper
+    assert pair.field_primary.region.mesh.cell_type == lower
+
+    # translate the upper block downwards, the initial gap between both blocks is 0.02
+    axis = field.region.mesh.dim - 1
+    field[0].values[field.region.mesh.points[:, axis] > 1.0, axis] = -0.06
+    values = field[0].values.copy()
+
+    force = contact.assemble.vector().toarray().ravel()
+    stiffness = contact.assemble.matrix().toarray()
+
+    assert contact.results.npoints_in_contact > 0
+    assert np.linalg.norm(force) > 0
+
+    # the stiffness matrix of the contact is symmetric
+    scale = np.abs(stiffness).max()
+    assert np.abs(stiffness - stiffness.T).max() < 1e-10 * scale
+
+    # central differences of the contact force vector for a subset of the active dofs
+    rng = np.random.default_rng(seed=0)
+    active = np.flatnonzero(np.abs(stiffness).sum(axis=0) > 0)
+    dofs = rng.choice(active, size=min(25, len(active)), replace=False)
+    tangent = np.zeros((len(force), len(dofs)))
+
+    eps = 1e-7
+    for j, dof in enumerate(dofs):
+        for sign in (1, -1):
+            perturbed = values.copy()
+            perturbed.ravel()[dof] += sign * eps
+
+            field[0].values[:] = perturbed
+            contact._values = None
+            contact._kinematics = None
+
+            vector = contact.assemble.vector().toarray().ravel()
+            tangent[:, j] += sign * vector / (2 * eps)
+
+    assert np.abs(stiffness[:, dofs] - tangent).max() < 1e-6 * scale
+
+
+@pytest.mark.parametrize("lower, upper", MIXED_PAIRS)
+def test_compression_of_different_cell_types(lower, upper):
+    "Two blocks with different cell types are compressed by a penalty contact."
+
+    field, solids = mixed_bodies(lower, upper)
+    contact = SolidBodyContact(solids[1], solids[0])
+
+    dim = field.region.mesh.dim
+    axis = dim - 1
+    z = field.region.mesh.points[:, axis]
+    axial = tuple(int(i == axis) for i in range(dim))
+    transverse = tuple(1 - i for i in axial)
+
+    key = ["fx", "fy", "fz"][axis]
+    boundaries = {
+        "fixed": fem.Boundary(field[0], **{key: 0.0}),
+        "clamped": fem.Boundary(field[0], **{key: z.max()}, skip=axial),
+        "move": fem.Boundary(field[0], **{key: z.max()}, skip=transverse),
+    }
+    step = fem.Step(
+        items=[*solids, contact],
+        ramp={boundaries["move"]: fem.math.linsteps([0, -0.1], num=3)},
+        boundaries=boundaries,
+    )
+    fem.Job(steps=[step]).evaluate(x0=field, verbose=0)
+
+    assert contact.results.npoints_in_contact > 0
+
+    gap = np.concatenate([g.ravel() for g in contact.results.gap])
+    assert np.all(gap < 0)
+    assert -gap.min() < 0.01
+
+    # the reaction force of the moved face is compressive
+    force = solids[1].assemble.vector(solids[1].field).toarray().reshape(-1, dim)
+    assert force[boundaries["move"].points, axis].sum() < 0
+
+
+def test_nitsche_requires_equal_cell_types():
+    "The contact surfaces of a Nitsche contact must be of the same cell type."
+
+    from felupe_contact import SolidBodyContactNitsche
+
+    field, solids = mixed_bodies("hexahedron", "tetra")
+
+    with pytest.raises(TypeError, match="cell types"):
+        SolidBodyContactNitsche(solids[1], solids[0])

@@ -3,6 +3,9 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+### Changed
+- The contact surfaces of `SolidBodyContact` may be of different cell types, e.g. the quads of a mesh of hexahedrons and the triangles of a mesh of tetrahedrons, or a linear and a quadratic mesh. The element formulations of the faces of both contact surfaces were already evaluated independently, only the meshes of both contact surfaces must be of the same dimension now. The bodies are created on their own regions and their fields are merged by `felupe.field.merge()`. `SolidBodyContactNitsche` still requires contact surfaces of the same cell type.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added
