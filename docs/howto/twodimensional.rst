@@ -3,7 +3,7 @@
 Plane Strain and Axisymmetric Contact
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The contact surfaces of a two-dimensional mesh are created on boundary regions of quads, e.g. a :class:`~felupe.RegionQuadBoundary`. The faces of these boundary regions are the edges of the cells. Like for the solid bodies, the out-of-plane behaviour is defined by the type of the displacement field: a :class:`~felupe.FieldPlaneStrain` or a :class:`~felupe.FieldAxisymmetric` is required. The types of the fields of both contact surfaces have to be equal. For a contact on a solid body, the contact surfaces are created with the type of the displacement field of the solid body.
+The contact surfaces of a two-dimensional mesh are created on boundary regions of quads or triangles, e.g. a :class:`~felupe.RegionQuadBoundary` or a :class:`~felupe.RegionTriangleBoundary`. The faces of these boundary regions are the edges of the cells. Like for the solid bodies, the out-of-plane behaviour is defined by the type of the displacement field: a :class:`~felupe.FieldPlaneStrain` or a :class:`~felupe.FieldAxisymmetric` is required. The types of the fields of both contact surfaces have to be equal. For a contact on a solid body, the contact surfaces are created with the type of the displacement field of the solid body.
 
 Plane strain
 ------------

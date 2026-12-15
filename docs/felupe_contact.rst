@@ -45,9 +45,9 @@ The building blocks of a model with a contact are taken from FElupe.
    :widths: 40 60
 
    *   - Solid bodies and their regions
-       - :class:`~felupe.SolidBody`, :class:`~felupe.SolidBodyNearlyIncompressible`, :class:`~felupe.RegionQuad`, :class:`~felupe.RegionQuadraticQuad`, :class:`~felupe.RegionBiQuadraticQuad`, :class:`~felupe.RegionHexahedron`, :class:`~felupe.RegionQuadraticHexahedron`, :class:`~felupe.RegionTriQuadraticHexahedron`
+       - :class:`~felupe.SolidBody`, :class:`~felupe.SolidBodyNearlyIncompressible`, :class:`~felupe.RegionQuad`, :class:`~felupe.RegionQuadraticQuad`, :class:`~felupe.RegionBiQuadraticQuad`, :class:`~felupe.RegionTriangle`, :class:`~felupe.RegionQuadraticTriangle`, :class:`~felupe.RegionHexahedron`, :class:`~felupe.RegionQuadraticHexahedron`, :class:`~felupe.RegionTriQuadraticHexahedron`, :class:`~felupe.RegionTetra`, :class:`~felupe.RegionQuadraticTetra`
    *   - Contact surfaces
-       - :class:`~felupe.RegionQuadBoundary`, :class:`~felupe.RegionQuadraticQuadBoundary`, :class:`~felupe.RegionBiQuadraticQuadBoundary`, :class:`~felupe.RegionHexahedronBoundary`, :class:`~felupe.RegionQuadraticHexahedronBoundary`, :class:`~felupe.RegionTriQuadraticHexahedronBoundary`
+       - :class:`~felupe.RegionQuadBoundary`, :class:`~felupe.RegionQuadraticQuadBoundary`, :class:`~felupe.RegionBiQuadraticQuadBoundary`, :class:`~felupe.RegionTriangleBoundary`, :class:`~felupe.RegionQuadraticTriangleBoundary`, :class:`~felupe.RegionHexahedronBoundary`, :class:`~felupe.RegionQuadraticHexahedronBoundary`, :class:`~felupe.RegionTriQuadraticHexahedronBoundary`, :class:`~felupe.RegionTetraBoundary`, :class:`~felupe.RegionQuadraticTetraBoundary`
    *   - Displacement fields
        - :class:`~felupe.Field`, :class:`~felupe.FieldPlaneStrain`, :class:`~felupe.FieldAxisymmetric`, :class:`~felupe.FieldContainer`
    *   - Steps, jobs and plugins

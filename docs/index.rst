@@ -44,7 +44,7 @@ The contact is an item of FElupe, i.e. it is added to the items of a :class:`~fe
 
    + three-dimensional, :class:`plane strain <felupe.FieldPlaneStrain>` and :class:`axisymmetric <felupe.FieldAxisymmetric>` problems
 
-   + all boundary regions of FElupe, i.e. faces with linear or quadratic shape functions
+   + all boundary regions of FElupe, i.e. faces with linear or quadratic shape functions of quads, hexahedrons, triangles and tetrahedrons
 
    + contact surfaces given by all faces on the outline of a mesh, i.e. no manual assignment of the faces in the contact zone is required
 
@@ -116,7 +116,7 @@ or by a clone of the repository in editable mode.
 
 felupe-contact has minimal requirements, all available at PyPI supporting all platforms.
 
-* `felupe <https://github.com/adtzlr/felupe>`_ (v12.0 or later) for the finite element infrastructure
+* `felupe <https://github.com/adtzlr/felupe>`_ (v12.5 or later) for the finite element infrastructure
 * `numpy <https://github.com/numpy/numpy>`_ for array operations
 * `scipy <https://github.com/scipy/scipy>`_ for sparse matrices and the contact search
 

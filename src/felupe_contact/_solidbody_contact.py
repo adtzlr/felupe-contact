@@ -471,7 +471,7 @@ def closest_point_projection(points, vertices, element, maxiter=12, tol=1e-10):
     :meth:`BatchedElement.evaluate() <felupe_contact._element.BatchedElement.evaluate>`.
     """
 
-    coordinates = np.zeros((element.dim, points.shape[-1]))
+    coordinates = np.repeat(element.center[:, None], points.shape[-1], axis=1)
     dcoordinates = np.zeros_like(coordinates)
 
     # the pairs which are not converged yet
@@ -508,9 +508,10 @@ def closest_point_projection(points, vertices, element, maxiter=12, tol=1e-10):
         step = dot(inv(hessian, determinant=determinant), fun, mode=(2, 1))
 
         # limit the step size (trust region) and the range of the natural element
-        # coordinates: only projections inside (or close to) a face are used
+        # coordinates: only projections inside (or close to) a face are used, i.e.
+        # the reference domain of a face is extended by a factor of two
         np.clip(step, -1.0, 1.0, out=step)
-        coordinates[:, active] = np.clip(coordinates[:, active] + step, -2.0, 2.0)
+        coordinates[:, active] = element.clip(coordinates[:, active] + step, 2.0)
         dcoordinates[:, active] = step
 
         active = active[np.any(np.abs(step) >= tol, axis=0)]
@@ -652,11 +653,16 @@ class ContactSurfacePair:
         )
 
         # characteristic size of the faces of both surfaces, i.e. the edge length of a
-        # face of a three-dimensional mesh and the length of a face (edge) in 2d
+        # face of a three-dimensional mesh and the length of a face (edge) in 2d. the
+        # area of a triangle is half of the area of a quad with the same edge lengths
         self.size = min(
             [
-                r.dV.sum(axis=0).mean() ** (1 / (self.dim - 1))
-                for r in [region, region_primary]
+                (r.dV.sum(axis=0).mean() * (2 if e.simplex else 1))
+                ** (1 / (self.dim - 1))
+                for r, e in [
+                    (region, self.element),
+                    (region_primary, self.element_primary),
+                ]
             ]
         )
 
@@ -788,7 +794,8 @@ class ContactSurfacePair:
             The element formulation of the faces.
         coordinates : ndarray of shape (dim - 1, ncells) or None, optional
             The natural element coordinates at which the in-plane vectors are evaluated
-            (default is None). If None, the center of a face is used.
+            (default is None). If None, the center of a face is used, see
+            :attr:`BatchedElement.center <felupe_contact._element.BatchedElement>`.
 
         Returns
         -------
@@ -797,7 +804,7 @@ class ContactSurfacePair:
         """
 
         if coordinates is None:
-            coordinates = np.zeros((element.dim, vertices.shape[-1]))
+            coordinates = np.repeat(element.center[:, None], vertices.shape[-1], axis=1)
 
         return np.einsum("aJp,aip->Jip", element.gradient(coordinates), vertices)
 
@@ -849,19 +856,21 @@ class ContactSurfacePair:
         vertices : ndarray of shape (npoints_per_face, dim, ncells_primary)
             The deformed coordinates of the points of the faces of the primary surface.
         extent : float
-            The extent of the natural element coordinates of a face, i.e. the range of
-            valid projections is ``[-extent, extent]``.
+            The extent of the reference domain of a face w.r.t. its center, i.e. the
+            range of valid projections is ``[-extent, extent]`` for a quad or a line,
+            see :meth:`BatchedElement.inside()
+            <felupe_contact._element.BatchedElement.inside>`.
 
         Returns
         -------
         dict
             A dict with the center :math:`\boldsymbol{c}` and the outward unit normal
-            vector :math:`\boldsymbol{n}_c` at the center of a face (the natural element
-            coordinates are zero), the radius of a sphere around the center, the upper
-            and the lower height of a face w.r.t. the tangent plane at its center, the
-            minimum and the maximum coordinates (bounding box) and the maximum angle
-            between the outward unit normal vectors of a face and the normal vector at
-            its center.
+            vector :math:`\boldsymbol{n}_c` at the center of a face (the center of the
+            reference domain of the face), the radius of a sphere around the center,
+            the upper and the lower height of a face w.r.t. the tangent plane at its
+            center, the minimum and the maximum coordinates (bounding box) and the
+            maximum angle between the outward unit normal vectors of a face and the
+            normal vector at its center.
 
         Notes
         -----
@@ -872,14 +881,15 @@ class ContactSurfacePair:
         maximum angle of the normal vectors is sampled on a grid of natural element
         coordinates, which includes the corners of the extended range, and it is
         enlarged by a safety factor of 1.25. The sampled angle is exact for faces with
-        linear (unnormalized) normal vectors, i.e. for bilinear quads and for linear and
-        quadratic lines (edges). The angle of a strongly curved (bent) face, which is
-        90 degrees or more, is replaced by 180 degrees, i.e. it is not bounded.
+        linear (unnormalized) normal vectors, i.e. for bilinear quads, for linear
+        triangles and for linear and quadratic lines (edges). The angle of a strongly
+        curved (bent) face, which is 90 degrees or more, is replaced by 180 degrees,
+        i.e. it is not bounded.
         """
 
         element = self.element_primary
 
-        h, dhdr, _ = element.evaluate(np.zeros((element.dim, 1)))
+        h, dhdr, _ = element.evaluate(element.center[:, None])
         center = np.einsum("a,aip->ip", h[:, 0], vertices)
         tangents = np.einsum("aJ,aip->Jip", dhdr[..., 0], vertices)
         normal = unit_normals(tangents, self.orientation_primary)
@@ -888,7 +898,7 @@ class ContactSurfacePair:
         offset = control - center
         height = np.einsum("jip,ip->jp", offset, normal)
 
-        samples = element._grid(extent, refinement=2)
+        samples = element.samples(extent, refinement=2)
         tangents = np.einsum("aJs,aip->Jisp", element.gradient(samples), vertices)
         normals = unit_normals(tangents, self.orientation_primary)
         cosine = np.einsum("isp,ip->sp", normals, normal).min(axis=0)
@@ -1154,7 +1164,10 @@ class ContactSurfacePair:
         tolerance : float
             The tolerance for the natural element coordinates of the projected points.
             A projection is only valid if the coordinates are within
-            ``[-1 - tolerance, 1 + tolerance]``.
+            ``[-1 - tolerance, 1 + tolerance]`` for a quad or a line, or within the
+            triangle, which is extended by the factor ``1 + tolerance`` w.r.t. its
+            center, see :meth:`BatchedElement.inside()
+            <felupe_contact._element.BatchedElement.inside>`.
         facing : float
             The minimum opposition of the outward unit normal vectors of a face-pair. A
             projection is only valid if
@@ -1343,7 +1356,7 @@ class ContactSurfacePair:
 
         # a projection is only valid if it is located inside a face of the primary
         # surface and if the (signed) distance is within the search distance
-        inside = np.all(np.abs(coordinates) <= 1 + released, axis=0)
+        inside = self.element_primary.inside(coordinates, released)
         valid = (
             converged
             & minimum
@@ -1364,7 +1377,7 @@ class ContactSurfacePair:
         # essential: a criterion which is based on the gap is ambiguous for integration
         # points which are located near the edges of the faces of the primary surface
         # and leads to an oscillating face-assignment between the iterations
-        hc = self.element_primary.function(np.clip(coordinates, -1.0, 1.0))
+        hc = self.element_primary.function(self.element_primary.clip(coordinates))
         distance = norm(
             points[:, point] - np.einsum("ap,aip->ip", hc, vertices_face), axis=0
         )
@@ -1962,8 +1975,8 @@ class ContactSurfacePair:
             \right) = 0
         """
 
-        coordinates = np.clip(coordinates, -2.0, 2.0)
         element = self.element_primary
+        coordinates = element.clip(coordinates, extent=2.0)
 
         for _ in range(maxiter):
             x = np.einsum("ap,aip->ip", element.function(coordinates), vertices)
@@ -1973,7 +1986,7 @@ class ContactSurfacePair:
             jacobian = np.einsum("Jip,Kip->JKp", tangents, a)
 
             step = np.einsum("JKp,Kp->Jp", inv(jacobian), residual)
-            coordinates = np.clip(coordinates + step, -2.0, 2.0)
+            coordinates = element.clip(coordinates + step, extent=2.0)
 
             if np.all(np.abs(step) < tol):
                 break
@@ -2634,9 +2647,12 @@ class SolidBodyContact:
     other are never in contact, while a large increment is detected.
 
     All boundary regions of FElupe are supported: the faces of a boundary region of a
-    three-dimensional mesh are (bi-) linear or quadratic quads and the faces of a
-    two-dimensional mesh are linear or quadratic lines (edges). For a solid body, the
-    boundary region is created for the region of its displacement field.
+    three-dimensional mesh are (bi-) linear or quadratic quads or linear or quadratic
+    triangles and the faces of a two-dimensional mesh are linear or quadratic lines
+    (edges). For a solid body, the boundary region is created for the region of its
+    displacement field. The boundary regions of triangles and tetrahedrons are created
+    with at least as many integration points per face as points per face, see
+    :func:`~felupe_contact._boundary.boundary_region`.
 
     ..  list-table:: The regions, boundary regions and faces of FElupe
         :header-rows: 1
@@ -2654,6 +2670,12 @@ class SolidBodyContact:
         *   - :class:`~felupe.RegionBiQuadraticQuad`
             - :class:`~felupe.RegionBiQuadraticQuadBoundary`
             - ``line3``
+        *   - :class:`~felupe.RegionTriangle`
+            - :class:`~felupe.RegionTriangleBoundary`
+            - ``line``
+        *   - :class:`~felupe.RegionQuadraticTriangle`
+            - :class:`~felupe.RegionQuadraticTriangleBoundary`
+            - ``line3``
         *   - :class:`~felupe.RegionHexahedron`
             - :class:`~felupe.RegionHexahedronBoundary`
             - ``quad``
@@ -2663,6 +2685,12 @@ class SolidBodyContact:
         *   - :class:`~felupe.RegionTriQuadraticHexahedron`
             - :class:`~felupe.RegionTriQuadraticHexahedronBoundary`
             - ``quad9``
+        *   - :class:`~felupe.RegionTetra`
+            - :class:`~felupe.RegionTetraBoundary`
+            - ``triangle``
+        *   - :class:`~felupe.RegionQuadraticTetra`
+            - :class:`~felupe.RegionQuadraticTetraBoundary`
+            - ``triangle6``
 
     In 2d, the out-of-plane behaviour is defined by the type of the displacement field:
     a :class:`~felupe.FieldPlaneStrain` or a :class:`~felupe.FieldAxisymmetric` is
@@ -2697,9 +2725,9 @@ class SolidBodyContact:
 
         The estimate of the penalty stiffness assumes an equal area per point of a
         contact surface. This is not the case for a boundary region of a mesh with
-        quadratic cells, where the diagonal entries of the stiffness matrix differ
-        between the points on the edges and the midpoints of a face. Hence the estimate
-        is stiffer for quadratic cells. Decrease ``penalty_scale`` or use smaller load
+        quadratic cells (also of quadratic triangles and tetrahedrons), where the
+        diagonal entries of the stiffness matrix differ between the points on the edges
+        and the midpoints of a face. Hence the estimate is stiffer for quadratic cells. Decrease ``penalty_scale`` or use smaller load
         increments if the Newton-Raphson method does not converge.
 
     ..  hint::

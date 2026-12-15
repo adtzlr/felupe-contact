@@ -47,7 +47,14 @@ BOUNDARY_REGIONS = [
         "hexahedron27",
         dict(order=2, calc_midfaces=True, calc_midvolumes=True),
     ),
+    (fem.RegionTriangleBoundary, "triangle", {}),
+    (fem.RegionQuadraticTriangleBoundary, "triangle6", dict(order=2)),
+    (fem.RegionTetraBoundary, "tetra", {}),
+    (fem.RegionQuadraticTetraBoundary, "tetra10", dict(order=2)),
 ]
+
+# the cell types of the faces with a triangle as reference domain
+SIMPLEX = ["tetra", "tetra10"]
 
 
 def faces(vertices, npairs=1):
@@ -57,11 +64,19 @@ def faces(vertices, npairs=1):
 
 
 def boundary_region(cls, convert):
-    "Return a boundary region of a rectangle- or a cube-mesh."
+    """Return a boundary region of a rectangle- or a cube-mesh (triangulated for the
+    boundary regions of triangles and tetrahedrons)."""
 
-    mesh = fem.Cube(n=3) if "Hexahedron" in cls.__name__ else fem.Rectangle(n=3)
+    three_dimensional = "Hexahedron" in cls.__name__ or "Tetra" in cls.__name__
+    mesh = fem.Cube(n=3) if three_dimensional else fem.Rectangle(n=3)
 
-    if convert:
+    if "Tetra" in cls.__name__ or "Triangle" in cls.__name__:
+        mesh = mesh.triangulate()
+
+        if convert:
+            mesh = mesh.add_midpoints_edges()
+
+    elif convert:
         mesh = fem.mesh.convert(mesh, **convert)
 
     return cls(mesh)
@@ -69,7 +84,9 @@ def boundary_region(cls, convert):
 
 @pytest.mark.parametrize("cell_type", list(FACE_ELEMENTS.keys()))
 def test_batched_element_matches_felupe(cell_type):
-    "The batched shape functions and their derivatives match those of FElupe."
+    """The batched shape functions and their derivatives match those of FElupe. The
+    gradients are compared to central differences of the shape functions of FElupe,
+    the hessians to those of FElupe (if available)."""
 
     element = FACE_ELEMENTS[cell_type]()
     batched = BatchedElement(element)
@@ -79,19 +96,35 @@ def test_batched_element_matches_felupe(cell_type):
 
     npoints, dim = batched.npoints, batched.dim
     shapes = [(npoints,), (npoints, dim), (npoints, dim, dim)]
-    methods = ["function", "gradient", "hessian"]
 
-    for method, shape in zip(methods, shapes):
-        values = getattr(batched, method)(coordinates)
-        reference = np.array(
+    def central_differences(point, eps=1e-6):
+        return np.stack(
             [
-                np.asarray(getattr(element, method)(point)).reshape(shape)
-                for point in coordinates.T
-            ]
+                element.function(point + eps * step)
+                - element.function(point - eps * step)
+                for step in np.eye(dim)
+            ],
+            axis=1,
+        ) / (2 * eps)
+
+    references = {
+        "function": element.function,
+        "gradient": central_differences,
+        "hessian": getattr(element, "hessian", None),
+    }
+
+    for (method, reference), shape in zip(references.items(), shapes):
+        values = getattr(batched, method)(coordinates)
+        assert values.shape == (*shape, coordinates.shape[-1])
+
+        if reference is None:
+            continue
+
+        expected = np.array(
+            [np.asarray(reference(point)).reshape(shape) for point in coordinates.T]
         )
 
-        assert values.shape == (*shape, coordinates.shape[-1])
-        assert np.allclose(values, np.moveaxis(reference, 0, -1))
+        assert np.allclose(values, np.moveaxis(expected, 0, -1), atol=1e-7)
 
 
 @pytest.mark.parametrize("cell_type", list(FACE_ELEMENTS.keys()))
@@ -169,10 +202,17 @@ def test_face_element(cls, cell_type, convert):
     # the boundary quadrature points are located on the first face of a cell, i.e. the
     # in-plane coordinates are their leading components
     coordinates = region.quadrature.points[:, : element.dim].T
+    scale = 1.0
+
+    # the first edge of a triangle is located on r = [0, 1], the coordinate of a line
+    # (edge) is in the range [-1, 1]
+    if cell_type in ["triangle", "triangle6"]:
+        coordinates = 2 * coordinates - 1
+        scale = 2.0
 
     assert np.allclose(region.h[index, :, 0], element.function(coordinates))
     assert np.allclose(
-        region.dhdr[index, : element.dim, :, 0], element.gradient(coordinates)
+        region.dhdr[index, : element.dim, :, 0], scale * element.gradient(coordinates)
     )
 
 
@@ -180,7 +220,7 @@ def test_face_element_requires_a_supported_cell_type():
     "A boundary region of an unsupported cell type is rejected."
 
     region = fem.RegionQuadBoundary(fem.Rectangle(n=3))
-    region.mesh.cell_type = "triangle"
+    region.mesh.cell_type = "wedge"
 
     with pytest.raises(NotImplementedError):
         face_element(region)
@@ -408,15 +448,127 @@ def test_control_net(cell_type, extent):
     values = rng.uniform(-1, 1, size=element.npoints)
     control = matrix @ values
 
-    axes = [np.linspace(-extent, extent, 11)] * element.dim
-    grid = np.array([a.ravel() for a in np.meshgrid(*axes, indexing="ij")])
-    function = values @ element.function(grid)
+    # the samples on the extended reference domain include its corners
+    samples = element.samples(extent, refinement=5)
+    function = values @ element.function(samples)
 
     assert np.all(function >= control.min() - 1e-12)
     assert np.all(function <= control.max() + 1e-12)
 
     # the corners of the patch are interpolated by the control points
-    corners = np.array(list(product([-extent, extent], repeat=element.dim))).T
+    if element.simplex:
+        corners = element.center[:, None] + extent * (
+            np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]) - element.center[:, None]
+        )
+    else:
+        corners = np.array(list(product([-extent, extent], repeat=element.dim))).T
+
     at_corners = values @ element.function(corners)
 
     assert np.all(np.isclose(at_corners[:, None], control[None, :]).any(axis=1))
+
+
+# the element formulation of the faces of a boundary region of a tetrahedron mesh
+TRIANGLE = BatchedElement(fem.Triangle())
+
+# a unit (right) triangle in the x-y-plane, located at z = 0
+TRIANGLE_XY = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+
+
+@pytest.mark.parametrize("cell_type", list(FACE_ELEMENTS.keys()))
+def test_reference_domain(cell_type):
+    "The faces of tetrahedrons are triangles, all other faces are quads or lines."
+
+    element = BatchedElement(FACE_ELEMENTS[cell_type]())
+
+    assert element.simplex == (cell_type in SIMPLEX)
+
+    # the center is located inside the reference domain and all points are inside
+    assert element.inside(element.center[:, None])[0]
+    assert np.all(element.inside(element.points.T))
+
+    # the samples of an extended reference domain are located inside this domain
+    for extent in [1.0, 1.5]:
+        samples = element.samples(extent, refinement=2)
+
+        assert np.all(element.inside(samples, extent - 1 + 1e-12))
+        assert np.allclose(element.clip(samples, extent), samples)
+
+
+def test_simplex_requires_a_triangle():
+    "Only two-dimensional simplex elements are supported."
+
+    with pytest.raises(NotImplementedError):
+        BatchedElement(fem.element.Line(), simplex=True)
+
+
+def test_simplex_inside():
+    "A point is inside the triangle if its barycentric coordinates are non-negative."
+
+    coordinates = np.array([[0.2, 0.5, 0.6, -0.02, 0.5], [0.2, 0.5, 0.6, 0.5, -0.02]])
+
+    assert np.array_equal(
+        TRIANGLE.inside(coordinates), [True, True, False, False, False]
+    )
+
+    # the triangle is extended by the tolerance w.r.t. its center
+    assert np.array_equal(
+        TRIANGLE.inside(coordinates, tolerance=0.1), [True, True, False, True, True]
+    )
+
+
+def test_simplex_clip_is_the_closest_point():
+    "The clipped coordinates are the closest point of the (extended) triangle."
+
+    rng = np.random.default_rng(seed=8)
+    coordinates = rng.uniform(-2, 3, size=(2, 200))
+
+    for extent in [1.0, 2.0]:
+        clipped = TRIANGLE.clip(coordinates, extent)
+        assert np.all(TRIANGLE.inside(clipped, extent - 1 + 1e-12))
+
+        # a fine sampling of the triangle has no point which is closer
+        samples = TRIANGLE.samples(extent, refinement=100)
+        distance = np.linalg.norm(coordinates - clipped, axis=0)
+        sampled = np.linalg.norm(
+            coordinates[:, :, None] - samples[:, None, :], axis=0
+        ).min(axis=1)
+
+        assert np.all(distance <= sampled + 1e-12)
+        assert np.all(sampled - distance < 2e-2 * extent)
+
+
+def test_closest_point_projection_on_a_triangle():
+    "The projection of a point onto a triangle, inside and outside of the triangle."
+
+    points = np.array([[0.2, 0.3, 1.0], [0.6, 0.6, -0.5], [-0.3, 0.4, 0.1]]).T
+    coordinates, converged = closest_point_projection(
+        points, faces(TRIANGLE_XY, 3), TRIANGLE
+    )
+
+    assert np.all(converged)
+    assert np.allclose(coordinates, points[:2])
+    assert np.array_equal(TRIANGLE.inside(coordinates), [True, False, False])
+
+
+def test_closest_point_projection_on_a_curved_triangle():
+    "The projection of a point onto a curved quadratic triangle is orthogonal."
+
+    element = BatchedElement(fem.QuadraticTriangle())
+    vertices = np.hstack([element.points, np.zeros((6, 1))])
+
+    # the midpoints of the edges are lifted, i.e. the triangle is curved
+    vertices[3:, 2] = 0.1
+
+    point = np.array([[0.3], [0.3], [0.5]])
+    coordinates, converged = closest_point_projection(
+        point, vertices[..., None], element
+    )
+
+    h, dhdr, _ = element.evaluate(coordinates)
+    x = np.einsum("ap,aip->ip", h, vertices[..., None])
+    tangents = np.einsum("aJp,aip->Jip", dhdr, vertices[..., None])
+
+    assert converged[0]
+    assert element.inside(coordinates)[0]
+    assert np.allclose(np.einsum("Jip,ip->Jp", tangents, point - x), 0.0)

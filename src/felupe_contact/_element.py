@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from itertools import product
+from math import factorial
 
 import numpy as np
 from felupe.element import (
@@ -9,6 +10,8 @@ from felupe.element import (
     Line,
     Quad,
     QuadraticQuad,
+    QuadraticTriangle,
+    Triangle,
 )
 from scipy.special import binom
 
@@ -21,14 +24,18 @@ def quadratic_line():
 
 # the element formulation of the faces of a boundary region, given for the cell type of
 # the mesh of the boundary region. the faces of a boundary region of a three-dimensional
-# mesh are quads and the faces of a two-dimensional mesh are lines (edges)
+# mesh are quads or triangles and the faces of a two-dimensional mesh are lines (edges)
 FACE_ELEMENTS = {
     "quad": Line,
     "quad8": quadratic_line,
     "quad9": quadratic_line,
+    "triangle": Line,
+    "triangle6": quadratic_line,
     "hexahedron": Quad,
     "hexahedron20": QuadraticQuad,
     "hexahedron27": BiQuadraticQuad,
+    "tetra": Triangle,
+    "tetra10": QuadraticTriangle,
 }
 
 
@@ -45,6 +52,11 @@ class BatchedElement:
     tol : float, optional
         The tolerance for the check of the polynomial expansion of the shape functions
         (default is 1e-10).
+    simplex : bool or None, optional
+        Flag to define the reference domain of the element as the unit triangle
+        ``r >= 0, s >= 0, r + s <= 1`` instead of the square ``[-1, 1]^dim`` (default
+        is None). If None, a two-dimensional element is a triangle if the natural
+        element coordinates of all its points are located on the unit triangle.
 
     Attributes
     ----------
@@ -56,8 +68,16 @@ class BatchedElement:
         The number of points of the element.
     dim : int
         The number of natural element coordinates.
+    simplex : bool
+        A flag which is True if the reference domain of the element is the unit
+        triangle and False if it is the square (or the line) ``[-1, 1]^dim``.
+    center : ndarray of shape (dim,)
+        The natural element coordinates of the center of the reference domain, i.e.
+        zeros for ``[-1, 1]^dim`` and ``(1/3, 1/3)`` for the unit triangle.
     order : ndarray of shape (dim,)
         The polynomial order of the shape functions per direction.
+    degree : int
+        The maximum polynomial order of the shape functions.
     exponents : ndarray of shape (nmonomials, dim)
         The exponents of the monomials of the polynomial basis.
     coefficients : ndarray of shape (npoints, nmonomials)
@@ -96,6 +116,14 @@ class BatchedElement:
     evaluated by a single evaluation of the monomials and a single matrix product, see
     :meth:`evaluate`.
 
+    The shape functions of a triangle are polynomials of a total degree, which are a
+    subset of the tensor-product polynomials of the same order per direction. Hence,
+    they are expanded in the same polynomial basis. Only the reference domain differs:
+    the range of valid natural element coordinates is the unit triangle with its
+    center at :math:`(1/3, 1/3)`. The reference domain, extended by a factor
+    ``extent`` w.r.t. its center, is used by the contact search, see :meth:`inside`,
+    :meth:`clip`, :meth:`samples` and :meth:`control_net`.
+
     Examples
     --------
     >>> import numpy as np
@@ -116,16 +144,34 @@ class BatchedElement:
     (4, 2, 2, 5)
     """
 
-    def __init__(self, element, tol=1e-10):
+    def __init__(self, element, tol=1e-10, simplex=None):
         self.element = element
         self.points = np.asarray(element.points, dtype=float)
         self.npoints, self.dim = self.points.shape
+
+        # the reference domain is a triangle if all points are located on the unit
+        # triangle, otherwise it is the square (or the line) [-1, 1]^dim
+        if simplex is None:
+            simplex = (
+                self.dim == 2
+                and self.points.min() >= -tol
+                and self.points.sum(axis=1).max() <= 1 + tol
+            )
+
+        if simplex and self.dim != 2:
+            raise NotImplementedError(
+                "Only two-dimensional simplex elements (triangles) are supported."
+            )
+
+        self.simplex = bool(simplex)
+        self.center = np.full(self.dim, 1 / 3 if self.simplex else 0.0)
 
         # the polynomial order per direction is given by the number of the distinct
         # coordinates of the points of the element
         self.order = np.array(
             [len(np.unique(coordinates)) - 1 for coordinates in self.points.T]
         )
+        self.degree = int(self.order.max())
 
         self.exponents = np.array(
             list(product(*[range(o + 1) for o in self.order])), dtype=int
@@ -172,6 +218,144 @@ class BatchedElement:
         grid = np.meshgrid(*axes, indexing="ij")
 
         return np.array([axis.ravel() for axis in grid])
+
+    def _barycentric(self, coordinates, extent=1.0):
+        """Return the barycentric coordinates of natural element coordinates w.r.t. the
+        unit triangle, extended by a factor ``extent`` w.r.t. its center, shape
+        (3, ...). The barycentric coordinates are non-negative inside the triangle."""
+
+        r, s = (
+            self.center[:, None]
+            + (coordinates.reshape(2, -1) - self.center[:, None]) / extent
+        )
+
+        return np.stack([1 - r - s, r, s]).reshape(3, *coordinates.shape[1:])
+
+    def samples(self, extent=1.0, refinement=1):
+        """Return natural element coordinates, which are sampled on the reference
+        domain of the element, extended by a factor ``extent`` w.r.t. its center.
+
+        Parameters
+        ----------
+        extent : float, optional
+            The extent of the reference domain w.r.t. its center (default is 1.0).
+        refinement : int, optional
+            The refinement of the samples (default is 1). The samples are finer than
+            the polynomial order, i.e. there are ``refinement * (order + 1) + 1``
+            samples per direction (or per edge of a triangle).
+
+        Returns
+        -------
+        ndarray of shape (dim, nsamples)
+            The sampled natural element coordinates, including the corners of the
+            (extended) reference domain.
+        """
+
+        if not self.simplex:
+            return self._grid(extent, refinement=refinement)
+
+        # the points of a triangular lattice on the unit triangle, which are moved
+        # to the triangle extended by the extent w.r.t. its center
+        n = refinement * (self.degree + 1)
+        i, j = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
+        lattice = np.array([i[i + j <= n], j[i + j <= n]]) / n
+
+        return self.center[:, None] + extent * (lattice - self.center[:, None])
+
+    def inside(self, coordinates, tolerance=0.0):
+        """Return a mask of the natural element coordinates, which are located inside
+        the reference domain of the element, extended by a (relative) tolerance.
+
+        Parameters
+        ----------
+        coordinates : ndarray of shape (dim, ...)
+            The natural element coordinates.
+        tolerance : float or ndarray of shape (...), optional
+            The relative tolerance (default is 0.0), i.e. the reference domain is
+            extended by the factor ``1 + tolerance`` w.r.t. its center. For
+            ``[-1, 1]^dim``, the coordinates must be within
+            ``[-1 - tolerance, 1 + tolerance]``.
+
+        Returns
+        -------
+        ndarray of bool of shape (...)
+            The mask of the coordinates inside the (extended) reference domain.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>>
+        >>> from felupe import Triangle
+        >>> from felupe_contact._element import BatchedElement
+        >>>
+        >>> element = BatchedElement(Triangle())
+        >>> element.inside(np.array([[0.2, 0.6, -0.01], [0.2, 0.6, 0.5]]))
+        array([ True, False, False])
+
+        >>> element.inside(np.array([[0.2, 0.6, -0.01], [0.2, 0.6, 0.5]]), 0.1)
+        array([ True, False,  True])
+
+        >>> element.inside(np.array([[0.2, 0.6, -0.01], [0.2, 0.6, 0.5]]), 0.75)
+        array([ True,  True,  True])
+        """
+
+        if not self.simplex:
+            return np.all(np.abs(coordinates) <= 1 + tolerance, axis=0)
+
+        return np.all(self._barycentric(coordinates, 1 + tolerance) >= 0, axis=0)
+
+    def clip(self, coordinates, extent=1.0):
+        """Return the natural element coordinates, projected on the reference domain
+        of the element, extended by a factor ``extent`` w.r.t. its center.
+
+        Parameters
+        ----------
+        coordinates : ndarray of shape (dim, ...)
+            The natural element coordinates.
+        extent : float, optional
+            The extent of the reference domain w.r.t. its center (default is 1.0).
+
+        Returns
+        -------
+        ndarray of shape (dim, ...)
+            The natural element coordinates, which are located inside the (extended)
+            reference domain. Coordinates inside are not changed.
+
+        Notes
+        -----
+        The coordinates are clipped to ``[-extent, extent]`` for a quad or a line.
+        For a triangle, the closest point (w.r.t. the natural element coordinates) of
+        the extended triangle is returned.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>>
+        >>> from felupe import Triangle
+        >>> from felupe_contact._element import BatchedElement
+        >>>
+        >>> element = BatchedElement(Triangle())
+        >>> element.clip(np.array([[0.2, 0.8, -0.5, 2.0], [0.2, 0.6, 0.5, -1.0]]))
+        array([[0.2, 0.6, 0. , 1. ],
+               [0.2, 0.4, 0.5, 0. ]])
+        """
+
+        if not self.simplex:
+            return np.clip(coordinates, -extent, extent)
+
+        # the coordinates w.r.t. the unit triangle
+        center = self.center.reshape(2, *[1] * (coordinates.ndim - 1))
+        r, s = np.maximum(center + (coordinates - center) / extent, 0.0)
+
+        # the points beyond the hypotenuse are projected on it, the points beyond its
+        # ends are moved to the corners of the triangle
+        excess = (r + s - 1) / 2
+        beyond = excess > 0
+
+        r = np.where(beyond, np.clip(r - excess, 0.0, 1.0), r)
+        s = np.where(beyond, 1 - r, s)
+
+        return center + extent * (np.stack([r, s]) - center)
 
     def _differentiate(self, axes):
         """Return the matrix ``D_mn`` which differentiates the monomials ``m_m`` w.r.t.
@@ -310,10 +494,45 @@ class BatchedElement:
 
         return self.evaluate(coordinates)[2]
 
+    def _bernstein(self, samples, extent):
+        """Return the tensor-product Bernstein polynomials of the range
+        ``[-extent, extent]``, evaluated at the samples, shape (nmonomials, nsamples)."""
+
+        # the 1d-Bernstein polynomials of the coordinates, scaled to [0, 1]
+        u = (samples / extent + 1) / 2
+        bernstein = np.ones((len(self.exponents), samples.shape[1]))
+
+        for axis, order in enumerate(self.order):
+            i = self.exponents[:, axis, None]
+            bernstein *= binom(order, i) * u[axis] ** i * (1 - u[axis]) ** (order - i)
+
+        return bernstein
+
+    def _bernstein_triangle(self, samples, extent):
+        """Return the Bernstein polynomials of the triangle, extended by the factor
+        ``extent`` w.r.t. its center, evaluated at the samples, shape
+        (ncontrolpoints, nsamples)."""
+
+        n = self.degree
+        barycentric = self._barycentric(samples, extent)
+
+        return np.array(
+            [
+                factorial(n)
+                / (factorial(i) * factorial(j) * factorial(n - i - j))
+                * barycentric[0] ** (n - i - j)
+                * barycentric[1] ** i
+                * barycentric[2] ** j
+                for i in range(n + 1)
+                for j in range(n + 1 - i)
+            ]
+        )
+
     def control_net(self, extent=1.0):
         r"""Return the matrix which transforms the points of a face into the control
         points of a Bézier patch. The Bézier patch is the face on the (extended) range
-        ``[-extent, extent]`` of the natural element coordinates.
+        ``[-extent, extent]`` of the natural element coordinates, or, for a triangle, on
+        the triangle which is extended by the factor ``extent`` w.r.t. its center.
 
         Parameters
         ----------
@@ -347,6 +566,17 @@ class BatchedElement:
         rigorous bounds of a face, which are used by the contact search to discard
         face-pairs without the expensive closest-point projection.
 
+        The shape functions of a triangle span the polynomials up to a total degree
+        :math:`n`, and so do the Bernstein polynomials of a triangular Bézier patch,
+        given by the barycentric coordinates :math:`\lambda_k` of the (extended)
+        triangle, see Eq. :eq:`bezier-triangle`.
+
+        ..  math::
+            :label: bezier-triangle
+
+            B_{ijk}(\boldsymbol{\xi}) = \frac{n!}{i!\ j!\ k!}\
+                \lambda_1^i\ \lambda_2^j\ \lambda_3^k, \quad i + j + k = n
+
         Examples
         --------
         >>> import numpy as np
@@ -363,17 +593,12 @@ class BatchedElement:
         """
 
         if extent not in self._control_nets:
-            samples = self._grid(extent)
+            samples = self.samples(extent, refinement=2)
 
-            # the 1d-Bernstein polynomials of the coordinates, scaled to [0, 1]
-            u = (samples / extent + 1) / 2
-            bernstein = np.ones((len(self.exponents), samples.shape[1]))
-
-            for axis, order in enumerate(self.order):
-                i = self.exponents[:, axis, None]
-                bernstein *= (
-                    binom(order, i) * u[axis] ** i * (1 - u[axis]) ** (order - i)
-                )
+            if self.simplex:
+                bernstein = self._bernstein_triangle(samples, extent)
+            else:
+                bernstein = self._bernstein(samples, extent)
 
             # the shape functions in terms of the bernstein polynomials (exact)
             values = self.function(samples)
