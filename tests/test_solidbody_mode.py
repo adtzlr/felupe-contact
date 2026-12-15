@@ -493,6 +493,16 @@ def test_boundary_regions(region, boundary):
     if region in convert:
         mesh = fem.mesh.convert(mesh, **convert[region])
 
+    # the meshes of triangles and tetrahedrons
+    if "Tetra" in region.__name__:
+        mesh = fem.Cube(n=3).triangulate()
+
+    if "Triangle" in region.__name__:
+        mesh = fem.Rectangle(n=3).triangulate()
+
+    if "Quadratic" in region.__name__ and mesh.cell_type in ["triangle", "tetra"]:
+        mesh = mesh.add_midpoints_edges()
+
     mask = mesh.points[:, 0] > 0.9
 
     assert type(boundary_region(region(mesh))) is boundary
@@ -513,12 +523,12 @@ def test_boundary_region_of_a_subclass():
 
 
 def test_boundary_region_of_an_unsupported_region():
-    "No boundary region is available for a tetrahedral region."
+    "No boundary region is available for a tetrahedral MINI region."
 
-    mesh = fem.Cube(n=3).triangulate()
+    mesh = fem.Cube(n=3).triangulate().add_midpoints_volumes()
 
-    with pytest.raises(NotImplementedError, match="RegionTetra"):
-        boundary_region(fem.RegionTetra(mesh))
+    with pytest.raises(NotImplementedError, match="RegionTetraMINI"):
+        boundary_region(fem.RegionTetraMINI(mesh))
 
 
 def test_contact_surface_of_a_boundary_region():

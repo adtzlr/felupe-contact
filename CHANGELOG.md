@@ -3,6 +3,16 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+### Added
+- Added the support of the boundary regions of triangles and tetrahedrons of FElupe v12.5 for `SolidBodyContact` and `SolidBodyContactNitsche`, with linear and quadratic shape functions: `RegionTriangleBoundary`, `RegionQuadraticTriangleBoundary`, `RegionTetraBoundary` and `RegionQuadraticTetraBoundary`. The contact surfaces of a solid body on a `RegionTriangle`, `RegionQuadraticTriangle`, `RegionTetra` or `RegionQuadraticTetra` are created on these boundary regions. The faces of a boundary region of tetrahedrons are (linear or quadratic) triangles, the faces of a boundary region of triangles are (linear or quadratic) lines.
+- Added the reference domain of a face to `BatchedElement`: the unit triangle for the faces of tetrahedrons and the range `[-1, 1]` for all other faces, see the new attributes `simplex` and `center` and the new methods `samples()`, `inside()` and `clip()`. The contact search (the initial guess and the range of the closest-point projection, the valid projections and the bounds of the faces) and the friction (the relocation of the anchors) are evaluated on the reference domain of the faces. The control points of a triangle are the control points of a triangular Bézier patch.
+- Added the quadrature rules of the boundary regions of triangles and tetrahedrons which are created for a solid body: at least as many integration points per face as points per face, i.e. two (linear) or three (quadratic) integration points per edge of a triangle and three (linear) or seven (quadratic) integration points per face of a tetrahedron. The default quadrature rules of FElupe use a single integration point per face of a linear cell.
+- Added an example with quadratic tetrahedrons.
+
+### Changed
+- Require FElupe v12.5 or later.
+- The characteristic size of the faces of a contact surface (the default of `max_distance`, `smoothing` and `elastic_slip`) is the edge length of a face for triangles too, i.e. the square root of twice the area of a triangle.
+
 ## [0.2.1] - 2026-12-12
 
 ### Fixed

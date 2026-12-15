@@ -5,9 +5,12 @@ import numpy as np
 import pytest
 
 from felupe_contact import SolidBodyContact
+from felupe_contact._boundary import BOUNDARY_QUADRATURES
 
 # the boundary regions of FElupe with their cell-region, the cell type of the faces and
-# the keyword arguments which convert a linear mesh into the mesh of the region
+# the keyword arguments which convert a linear mesh into the mesh of the region. a mesh
+# of triangles or tetrahedrons is created by `triangulate`, its midpoints of the edges
+# are added by `midpoints`
 BOUNDARY_REGIONS = [
     (fem.RegionQuad, fem.RegionQuadBoundary, "line", {}),
     (
@@ -35,7 +38,55 @@ BOUNDARY_REGIONS = [
         "quad9",
         dict(order=2, calc_midfaces=True, calc_midvolumes=True),
     ),
+    (fem.RegionTriangle, fem.RegionTriangleBoundary, "line", dict(triangulate=True)),
+    (
+        fem.RegionQuadraticTriangle,
+        fem.RegionQuadraticTriangleBoundary,
+        "VTK_LAGRANGE_LINE",
+        dict(triangulate=True, midpoints=True),
+    ),
+    (fem.RegionTetra, fem.RegionTetraBoundary, "triangle", dict(triangulate=True)),
+    (
+        fem.RegionQuadraticTetra,
+        fem.RegionQuadraticTetraBoundary,
+        "triangle6",
+        dict(triangulate=True, midpoints=True),
+    ),
 ]
+
+
+def dimension(boundary_region):
+    "Return the dimension of the mesh of a boundary region."
+
+    name = boundary_region.__name__
+    return 3 if "Hexahedron" in name or "Tetra" in name else 2
+
+
+def convert_mesh(mesh, convert=None):
+    "Convert a linear mesh of quads or hexahedrons into the mesh of a region."
+
+    if not convert:
+        return mesh
+
+    convert = dict(convert)
+
+    if convert.pop("triangulate", False):
+        mesh = mesh.triangulate()
+
+        if convert.pop("midpoints", False):
+            mesh = mesh.add_midpoints_edges()
+
+    return fem.mesh.convert(mesh, **convert) if convert else mesh
+
+
+def boundary(cls, mesh, **kwargs):
+    """Return a boundary region with the quadrature rule of a contact surface, see
+    ``BOUNDARY_QUADRATURES``."""
+
+    if cls in BOUNDARY_QUADRATURES:
+        kwargs["quadrature"] = BOUNDARY_QUADRATURES[cls]()
+
+    return cls(mesh, **kwargs)
 
 
 def cases():
@@ -43,7 +94,7 @@ def cases():
 
     parameters = []
     for cell_region, boundary_region, face_type, convert in BOUNDARY_REGIONS:
-        dim = 3 if "Hexahedron" in boundary_region.__name__ else 2
+        dim = dimension(boundary_region)
 
         # in 2d, the out-of-plane behaviour is defined by the type of the field
         types = (
@@ -94,7 +145,7 @@ def two_blocks(dim, convert=None, axis=None):
         [rectangle(a, b, n, axis), rectangle(c, d, n, axis)], merge=True
     ).stack()
 
-    return fem.mesh.convert(mesh, **convert) if convert else mesh
+    return convert_mesh(mesh, convert)
 
 
 def penetrating(mesh, field_type, cell_region, boundary_region, **kwargs):
@@ -103,7 +154,8 @@ def penetrating(mesh, field_type, cell_region, boundary_region, **kwargs):
 
     axis = mesh.dim - 1
 
-    surface = fem.FieldContainer([field_type(boundary_region(mesh), dim=mesh.dim)])
+    region = boundary(boundary_region, mesh)
+    surface = fem.FieldContainer([field_type(region, dim=mesh.dim)])
     contact = SolidBodyContact(surface, surface, **kwargs)
 
     field = fem.FieldContainer([field_type(cell_region(mesh), dim=mesh.dim)])
@@ -120,7 +172,7 @@ def test_stiffness_is_the_tangent_of_the_force(
 ):
     "The contact stiffness matrix is the tangent of the contact force vector."
 
-    dim = 3 if "Hexahedron" in region.__name__ else 2
+    dim = dimension(region)
     mesh = two_blocks(dim, convert)
     contact, field = penetrating(
         mesh, field_type, cell_region, region, penalty=100.0, max_distance=0.4
@@ -231,8 +283,22 @@ def test_differential_area_of_an_axisymmetric_field():
     assert np.all(pair.dA[np.isclose(radius, 0.0)] == 0.0)
 
 
+REGIONS_2D = [
+    (fem.RegionQuad, fem.RegionQuadBoundary, {}),
+    (fem.RegionTriangle, fem.RegionTriangleBoundary, dict(triangulate=True)),
+    (
+        fem.RegionQuadraticTriangle,
+        fem.RegionQuadraticTriangleBoundary,
+        dict(triangulate=True, midpoints=True),
+    ),
+]
+
+
+@pytest.mark.parametrize("cell_region, boundary_region, convert", REGIONS_2D)
 @pytest.mark.parametrize("field_type", [fem.FieldPlaneStrain, fem.FieldAxisymmetric])
-def test_contact_force_of_a_uniform_penetration(field_type):
+def test_contact_force_of_a_uniform_penetration(
+    field_type, cell_region, boundary_region, convert
+):
     """The total contact force of a uniform penetration is the product of the contact
     pressure and the area of the contact zone. This is the width of the contact zone
     for a plane strain field and the area of a circle for an axisymmetric field."""
@@ -245,11 +311,12 @@ def test_contact_force_of_a_uniform_penetration(field_type):
     bottom = rectangle((0.0, 0.0), (1.0, 1.0), (5, 5), axis)
     top = rectangle((0.0, 1.0 + gap), (width, 1.6), (4, 4), axis)
     mesh = fem.MeshContainer([bottom, top], merge=True).stack()
+    mesh = convert_mesh(mesh, convert)
 
     z = mesh.points[:, axis]
 
     def surface(mask):
-        region = fem.RegionQuadBoundary(mesh, mask=mask)
+        region = boundary(boundary_region, mesh, mask=mask)
         return fem.FieldContainer([field_type(region, dim=2)])
 
     # the contact zone is the face of the upper block, which is the secondary surface
@@ -258,7 +325,7 @@ def test_contact_force_of_a_uniform_penetration(field_type):
         secondary, surface(np.isclose(z, 1.0)), penalty=penalty, smoothing=0.0
     )
 
-    field = fem.FieldContainer([field_type(fem.RegionQuad(mesh), dim=2)])
+    field = fem.FieldContainer([field_type(cell_region(mesh), dim=2)])
     field[0].values[z > 1.0, axis] = -(gap + penetration)
 
     force = contact.assemble.vector(field=field).toarray().reshape(-1, 2)
@@ -273,6 +340,53 @@ def test_contact_force_of_a_uniform_penetration(field_type):
     assert np.isclose(total, penalty * penetration * area)
 
 
+REGIONS_3D = [
+    (fem.RegionHexahedron, fem.RegionHexahedronBoundary, {}),
+    (fem.RegionTetra, fem.RegionTetraBoundary, dict(triangulate=True)),
+    (
+        fem.RegionQuadraticTetra,
+        fem.RegionQuadraticTetraBoundary,
+        dict(triangulate=True, midpoints=True),
+    ),
+]
+
+
+@pytest.mark.parametrize("cell_region, boundary_region, convert", REGIONS_3D)
+def test_contact_force_of_a_uniform_penetration_3d(
+    cell_region, boundary_region, convert
+):
+    """The total contact force of a uniform penetration is the product of the contact
+    pressure and the area of the contact zone, also for the faces of tetrahedrons."""
+
+    penalty, penetration, gap, width = 100.0, 0.04, 0.02, 0.7
+
+    bottom = fem.Cube(a=(0, 0, 0), b=(1, 1, 1), n=(5, 5, 3))
+    top = fem.Cube(a=(0, 0, 1 + gap), b=(width, width, 1.6), n=(4, 4, 3))
+    mesh = convert_mesh(fem.MeshContainer([bottom, top], merge=True).stack(), convert)
+
+    def surface(mask):
+        region = boundary(boundary_region, mesh, mask=mask)
+        return fem.FieldContainer([fem.Field(region, dim=3)])
+
+    # the contact zone is the face of the upper block, which is the secondary surface
+    secondary = surface(np.isclose(mesh.z, 1.0 + gap))
+    contact = SolidBodyContact(
+        secondary, surface(np.isclose(mesh.z, 1.0)), penalty=penalty, smoothing=0.0
+    )
+
+    field = fem.FieldContainer([fem.Field(cell_region(mesh), dim=3)])
+    field[0].values[mesh.z > 1.0, 2] = -(gap + penetration)
+
+    force = contact.assemble.vector(field=field).toarray().reshape(-1, 3)
+
+    # all integration points of the face of the upper block are in contact
+    assert contact.results.npoints_in_contact == secondary.region.dV.size
+    assert np.allclose(contact.results.gap[0], -penetration)
+
+    total = np.abs(force[mesh.z > 1.0, 2].sum())
+    assert np.isclose(total, penalty * penetration * width**2)
+
+
 @pytest.mark.parametrize("cell_region, region, face_type, convert, field_type", cases())
 def test_solid_body_creates_the_boundary_region(
     cell_region, region, face_type, convert, field_type
@@ -280,7 +394,7 @@ def test_solid_body_creates_the_boundary_region(
     """A contact of a solid body creates the boundary region of its region with a field
     of the same type and the same results as the boundary region of FElupe."""
 
-    dim = 3 if "Hexahedron" in region.__name__ else 2
+    dim = dimension(region)
     mesh = two_blocks(dim, convert)
     kwargs = dict(penalty=100.0, max_distance=0.4)
     contact, field = penetrating(mesh, field_type, cell_region, region, **kwargs)
@@ -302,3 +416,69 @@ def test_solid_body_creates_the_boundary_region(
     assert np.allclose(contact_solid.assemble.vector().toarray(), force)
     assert np.allclose(contact_solid.assemble.matrix().toarray(), stiffness)
     assert contact_solid.results.npoints_in_contact > 0
+
+
+SIMPLEX_REGIONS = [
+    (fem.RegionTriangle, dict(triangulate=True), fem.FieldPlaneStrain),
+    (fem.RegionTriangle, dict(triangulate=True), fem.FieldAxisymmetric),
+    (
+        fem.RegionQuadraticTriangle,
+        dict(triangulate=True, midpoints=True),
+        fem.FieldPlaneStrain,
+    ),
+    (fem.RegionTetra, dict(triangulate=True), fem.Field),
+    (fem.RegionQuadraticTetra, dict(triangulate=True, midpoints=True), fem.Field),
+]
+
+
+@pytest.mark.parametrize("contact_type", ["penalty", "nitsche", "friction"])
+@pytest.mark.parametrize("cell_region, convert, field_type", SIMPLEX_REGIONS)
+def test_compression_of_simplex_meshes(cell_region, convert, field_type, contact_type):
+    """Two blocks of triangles or tetrahedrons are compressed. The contact surfaces
+    are created on the outline of the mesh of the solid body."""
+
+    from felupe_contact import SolidBodyContactNitsche
+
+    dim = 3 if field_type is fem.Field else 2
+    axis = 0 if field_type is fem.FieldAxisymmetric else dim - 1
+    mesh = two_blocks(dim, convert, axis=axis)
+
+    field = fem.FieldContainer([field_type(cell_region(mesh), dim=dim)])
+    solid = fem.SolidBody(umat=fem.NeoHooke(mu=1.0, bulk=50.0), field=field)
+
+    if contact_type == "nitsche":
+        contact = SolidBodyContactNitsche(solid)
+    else:
+        friction = 0.3 if contact_type == "friction" else 0.0
+        contact = SolidBodyContact(solid, friction=friction)
+
+    z = mesh.points[:, axis]
+    axial = tuple(int(i == axis) for i in range(dim))
+    transverse = tuple(1 - i for i in axial)
+
+    key = ["fx", "fy", "fz"][axis]
+    boundaries = {
+        "fixed": fem.Boundary(field[0], **{key: 0.0}),
+        "clamped": fem.Boundary(field[0], **{key: z.max()}, skip=axial),
+        "move": fem.Boundary(field[0], **{key: z.max()}, skip=transverse),
+    }
+    step = fem.Step(
+        items=[solid, contact],
+        ramp={boundaries["move"]: fem.math.linsteps([0, -0.1], num=3)},
+        boundaries=boundaries,
+    )
+    fem.Job(steps=[step]).evaluate(verbose=0)
+
+    assert contact.results.npoints_in_contact > 0
+
+    # the penetration is small compared to the compression of the upper block. a
+    # Nitsche contact also considers integration points in front of the faces
+    gap = np.concatenate([g.ravel() for g in contact.results.gap])
+    assert -gap.min() < 0.01
+
+    if contact_type != "nitsche":
+        assert np.all(gap < 0)
+
+    # the reaction force of the moved face is compressive
+    force = solid.assemble.vector(field).toarray().reshape(-1, dim)
+    assert force[boundaries["move"].points, axis].sum() < 0

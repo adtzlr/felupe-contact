@@ -13,8 +13,18 @@ from felupe import (
     RegionQuadraticHexahedronBoundary,
     RegionQuadraticQuad,
     RegionQuadraticQuadBoundary,
+    RegionQuadraticTetra,
+    RegionQuadraticTetraBoundary,
+    RegionQuadraticTriangle,
+    RegionQuadraticTriangleBoundary,
+    RegionTetra,
+    RegionTetraBoundary,
+    RegionTriangle,
+    RegionTriangleBoundary,
     RegionTriQuadraticHexahedron,
     RegionTriQuadraticHexahedronBoundary,
+    TetrahedronBoundaryQuadrature,
+    TriangleBoundaryQuadrature,
 )
 
 # the boundary region which belongs to the region of a solid body
@@ -22,9 +32,29 @@ BOUNDARY_REGIONS = {
     RegionQuad: RegionQuadBoundary,
     RegionQuadraticQuad: RegionQuadraticQuadBoundary,
     RegionBiQuadraticQuad: RegionBiQuadraticQuadBoundary,
+    RegionTriangle: RegionTriangleBoundary,
+    RegionQuadraticTriangle: RegionQuadraticTriangleBoundary,
     RegionHexahedron: RegionHexahedronBoundary,
     RegionQuadraticHexahedron: RegionQuadraticHexahedronBoundary,
     RegionTriQuadraticHexahedron: RegionTriQuadraticHexahedronBoundary,
+    RegionTetra: RegionTetraBoundary,
+    RegionQuadraticTetra: RegionQuadraticTetraBoundary,
+}
+
+# the quadrature rules of the boundary regions of the simplex regions, which differ
+# from the default quadrature rules of FElupe. a contact surface requires at least as
+# many integration points per face as points per face, otherwise the faces are not
+# able to resist all modes of a penetration. the default quadrature rules of FElupe
+# are used for all other boundary regions.
+BOUNDARY_QUADRATURES = {
+    # two integration points per line (edge)
+    RegionTriangleBoundary: lambda: TriangleBoundaryQuadrature(order=2),
+    # three integration points per quadratic line (edge)
+    RegionQuadraticTriangleBoundary: lambda: TriangleBoundaryQuadrature(order=4),
+    # three integration points per triangle
+    RegionTetraBoundary: lambda: TetrahedronBoundaryQuadrature(order=2),
+    # seven integration points per quadratic triangle (all weights are positive)
+    RegionQuadraticTetraBoundary: lambda: TetrahedronBoundaryQuadrature(order=5),
 }
 
 
@@ -50,6 +80,13 @@ def boundary_region(region, mask=None):
     The boundary region is looked up for the type of the region and for its base
     classes, i.e. a subclass of a region of FElupe is supported as well.
 
+    The boundary regions of triangles and tetrahedrons are created with a quadrature
+    rule which has at least as many integration points per face as points per face,
+    see ``BOUNDARY_QUADRATURES``. The default quadrature rules of FElupe for these
+    boundary regions use one integration point per face (edge) of a linear cell, which
+    is not sufficient for a contact surface. The quadrature rules of all other boundary
+    regions are the default quadrature rules of FElupe.
+
     Examples
     --------
     >>> import felupe as fem
@@ -63,11 +100,26 @@ def boundary_region(region, mask=None):
 
     >>> boundary.mesh.ncells
     24
+
+    A face of a tetrahedron is integrated by three integration points.
+
+    >>> boundary = boundary_region(fem.RegionTetra(mesh.triangulate()))
+    >>> type(boundary).__name__
+    'RegionTetraBoundary'
+
+    >>> boundary.quadrature.npoints
+    3
     """
 
     for cls in type(region).__mro__:
         if cls in BOUNDARY_REGIONS:
-            return BOUNDARY_REGIONS[cls](region.mesh, mask=mask)
+            boundary = BOUNDARY_REGIONS[cls]
+            kwargs = {}
+
+            if boundary in BOUNDARY_QUADRATURES:
+                kwargs["quadrature"] = BOUNDARY_QUADRATURES[boundary]()
+
+            return boundary(region.mesh, mask=mask, **kwargs)
 
     names = ", ".join([f"`{cls.__name__}`" for cls in BOUNDARY_REGIONS])
 
