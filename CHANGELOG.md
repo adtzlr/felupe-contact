@@ -3,6 +3,8 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-16
+
 ### Added
 - Added the support of solid bodies with mixed fields to `SolidBodyContactNitsche`, e.g. a `NearlyIncompressible` material or a `ThreeFieldVariation` on `FieldsMixed`, for all combinations of the displacement field and the (scalar) dual fields of FElupe: Q1/P0, Q2/P0, Q2/Q1, P2/P1 and MINI, in three dimensions, plane strain and axisymmetric. The stress tensor is evaluated by the material model of the solid body with the deformation gradient tensor and the dual fields (e.g. the pressure and the volume ratio) at the same integration points of the contact surface, like in the solid body. The dual fields are interpolated by the shape functions of their (dual) cells at the coordinates of the integration points within the reference domain of the cells of the mesh. The dual fields are added to the field container of the contact and the contact stiffness matrix contains the change of the contact tractions w.r.t. the dual fields, also with friction. Field containers which are merged by `felupe.field.merge()` are supported, i.e. the dual fields are mapped to their slots in the top-level field container.
 - Added the methods `SurfaceStress.interpolate()`, `SurfaceStress.columns()` and `SurfaceStress.dofs_dual()`.
