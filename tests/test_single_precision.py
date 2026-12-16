@@ -98,20 +98,28 @@ def test_stiff_body_in_single_precision_converges():
     assert np.isclose(forces[np.float32], forces[np.float64], rtol=1e-2)
 
 
+@pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("friction", [0.0, 0.3])
-def test_nitsche_dtype_of_the_field(friction):
+def test_nitsche_dtype_of_the_field(friction, mixed):
     dtype = np.float32
     block = fem.Rectangle(a=(0, 0), b=(1, 1), n=(4, 4))
     mesh = fem.MeshContainer(
         [block, fem.Rectangle(a=(0.1, 0.98), b=(0.9, 1.5), n=(3, 3))], merge=True
     ).stack()
     region = fem.RegionQuad(mesh).astype(dtype)
-    field = fem.FieldContainer([fem.FieldPlaneStrain(region, dim=2, dtype=dtype)])
-    solid = fem.SolidBody(fem.NeoHooke(mu=1.0, bulk=50.0), field)
+
+    if mixed:
+        field = fem.FieldsMixed(region, n=3, planestrain=True, dtype=dtype)
+        umat = fem.NearlyIncompressible(fem.NeoHooke(mu=1.0), bulk=50.0)
+    else:
+        field = fem.FieldContainer([fem.FieldPlaneStrain(region, dim=2, dtype=dtype)])
+        umat = fem.NeoHooke(mu=1.0, bulk=50.0)
+
+    solid = fem.SolidBody(umat, field)
     contact = SolidBodyContactNitsche(solid, max_distance=0.4, friction=friction)
 
     field[0].values[mesh.points[:, 1] > 1.0, 1] = dtype(-0.1)
     field[0].values[mesh.points[:, 1] > 1.0, 0] = dtype(0.05)
 
-    assert contact.assemble.vector(field).dtype == dtype
-    assert contact.assemble.matrix(field).dtype == dtype
+    assert contact.assemble.vector(contact.field).dtype == dtype
+    assert contact.assemble.matrix(contact.field).dtype == dtype

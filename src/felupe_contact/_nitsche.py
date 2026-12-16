@@ -9,8 +9,11 @@ from felupe import (
     FieldContainer,
     RegionBoundary,
     SolidBodyNearlyIncompressible,
+    TetraMINI,
+    TriangleMINI,
 )
 from felupe.math import det
+from scipy.sparse import coo_matrix
 
 from ._element import face_element
 from ._solidbody_contact import SolidBodyContact, contiguous, own_points
@@ -89,18 +92,28 @@ def validate(solid):
             "evaluated by the stress tensors of the solid bodies."
         )
 
-    if len(field.fields) > 1:
-        raise NotImplementedError(
-            "Solid bodies with mixed-field formulations are not supported, the field "
-            "container of a solid body must only contain the displacement field. Use a "
-            "`SolidBodyNearlyIncompressible` for (nearly) incompressible materials."
-        )
-
     if isinstance(field[0].region, RegionBoundary):
         raise TypeError(
             "The displacement field of a solid body must be created on the region of "
             "the cells, not on a boundary region."
         )
+
+    # the dual fields of a mixed-field formulation, e.g. the pressure and the volume
+    # ratio of a nearly incompressible material on mixed fields, are interpolated at
+    # the integration points of the contact surface
+    if len(field.fields) > 1:
+        if field.take is not None:
+            raise NotImplementedError(
+                "Field containers with selected fields (`take`) are not supported."
+            )
+
+        for dual in field.fields[1:]:
+            if dual.dim != 1 or dual.region.mesh.ncells != field[0].region.mesh.ncells:
+                raise NotImplementedError(
+                    "Only scalar dual fields of a mixed-field formulation are "
+                    "supported, which are given on the cells of the region of the "
+                    "displacement field, e.g. by `FieldsMixed`."
+                )
 
 
 class SurfaceStress:
@@ -145,6 +158,20 @@ class SurfaceStress:
 
         \boldsymbol{P} = \frac{\partial \psi}{\partial \boldsymbol{F}}
             + p\ \frac{\partial J}{\partial \boldsymbol{F}}
+
+    For a solid body with mixed fields, e.g. a nearly incompressible material on
+    :class:`~felupe.FieldsMixed`, the dual fields (like the pressure and the volume
+    ratio) are interpolated at the integration points of the faces by the shape
+    functions of their (dual) cells, see Eq. :eq:`nitsche-dual-fields`. These are
+    evaluated at the coordinates of the integration points within the reference
+    domain of the cells of the mesh. Like in the solid body, the material model is
+    evaluated with the deformation gradient tensor and the dual fields at the same
+    integration points.
+
+    ..  math::
+        :label: nitsche-dual-fields
+
+        p = \sum_i \hat{h}_i\ \hat{p}_i
     """
 
     def __init__(self, solid, surface):
@@ -195,6 +222,17 @@ class SurfaceStress:
         if self.incompressible:
             self._init_volume(solid)
 
+        # the dual fields of a mixed-field formulation, their offsets within the field
+        # container of the contact (set by the contact) and their number of variables
+        self.duals = list(solid.field.fields[1:])
+        self.offsets = []
+        self.h_duals = []
+        self.cells_duals = []
+        self.ndual = 0
+
+        if self.duals:
+            self._init_duals(solid)
+
     def _init_volume(self, solid):
         "Initialize the cells of the solid body for the cell-wise constant pressure."
 
@@ -212,6 +250,58 @@ class SurfaceStress:
         if self.axisymmetric:
             self.radius_volume = solid.field[0].radius
             self.dV_volume = 2 * np.pi * self.radius_volume * region.dV
+
+    def _init_duals(self, solid):
+        """Initialize the shape functions of the dual fields of a mixed-field
+        formulation at the integration points of the faces."""
+
+        region = solid.field[0].region
+        element = region.element
+
+        self.cell, self.permutation = volume_cells(self.cells, region.mesh.cells)
+
+        # the points of the element which describe the geometry of the reference domain,
+        # i.e. without the hierarchical bubble point of a MINI element
+        npoints = len(element.points)
+        if isinstance(element, (TriangleMINI, TetraMINI)):
+            npoints -= 1
+
+        # the cells of the boundary region are rotated cells of the mesh, i.e. the
+        # integration points of the faces are mapped to the reference domain of the
+        # (unrotated) cells of the mesh by the points of the element
+        points = element.points[self.permutation[:, :npoints]]
+        coords = np.einsum("aq,cak->qck", self.h[:npoints], points)
+
+        unique, inverse = np.unique(
+            np.round(coords.reshape(-1, coords.shape[-1]), 12),
+            axis=0,
+            return_inverse=True,
+        )
+
+        for dual in self.duals:
+            function = dual.region.element.function
+            h = np.array([np.ravel(function(r)) for r in unique])
+            h = h[inverse.ravel()].reshape(*coords.shape[:2], -1)
+
+            self.h_duals.append(np.ascontiguousarray(h.transpose(2, 0, 1)))
+            self.cells_duals.append(dual.region.mesh.cells[self.cell])
+
+        self.ndual = sum([h.shape[0] for h in self.h_duals])
+
+    def interpolate(self):
+        """Return the values of the dual fields of a mixed-field formulation at all
+        integration points of the contact surface.
+
+        Returns
+        -------
+        list of ndarray of shape (1, nquadraturepoints, ncells)
+            The interpolated values of the dual fields.
+        """
+
+        return [
+            np.einsum("aqc,ca->qc", h, dual.values[cells, 0])[None]
+            for dual, h, cells in zip(self.duals, self.h_duals, self.cells_duals)
+        ]
 
     def kwargs(self):
         """Return the keyword-arguments of the methods ``gradient`` and ``hessian`` of
@@ -254,15 +344,18 @@ class SurfaceStress:
         -------
         dict
             A dict with the deformation gradient tensor ``F``, the first Piola-Kirchhoff
-            stress tensor ``P`` and the trial state variables ``statevars``.
+            stress tensor ``P``, the trial state variables ``statevars`` and the
+            interpolated values of the dual fields of a mixed-field formulation
+            ``duals``, see :meth:`interpolate`.
         """
 
         self.field[0].values = values
 
         F = self.field.extract()[0]
-        gradient = self.umat.gradient([F, statevars], **self.kwargs())
+        duals = self.interpolate()
+        gradient = self.umat.gradient([F, *duals, statevars], **self.kwargs())
 
-        return {"F": F, "P": gradient[0], "statevars": gradient[-1]}
+        return {"F": F, "P": gradient[0], "statevars": gradient[-1], "duals": duals}
 
     def cell_volumes(self, values, cells):
         r"""Return the deformed volumes of cells of the solid body and their variations.
@@ -335,7 +428,8 @@ class SurfaceStress:
             ``N`` at the integration points in contact. For a
             :class:`~felupe.SolidBodyNearlyIncompressible`, the pressure, the cofactor
             of the deformation gradient tensor and the variations of the cell volumes
-            are included.
+            are included. For a solid body with mixed fields, the values of the dual
+            fields are included as ``dual0``, ``dual1``, etc.
 
         Notes
         -----
@@ -357,6 +451,10 @@ class SurfaceStress:
         N = self.normals[:, q, c]
 
         result = {"F": F, "N": N}
+
+        # the values of the dual fields of a mixed-field formulation
+        for i, dual in enumerate(evaluated["duals"]):
+            result[f"dual{i}"] = dual[:, q, c]
 
         if self.incompressible:
             cells, inverse = np.unique(self.cell[c], return_inverse=True)
@@ -408,10 +506,12 @@ class SurfaceStress:
 
         Returns
         -------
-        ndarray of shape (npoints_per_cell * dim, npairs)
+        ndarray of shape (npoints_per_cell * dim + ndual, npairs)
             The change of the normal component of the traction vector. With
             ``vector=True``, the change of the traction vector of shape ``(dim,
-            npoints_per_cell * dim, npairs)`` is returned.
+            npoints_per_cell * dim + ndual, npairs)`` is returned. For a solid body
+            with mixed fields, the change w.r.t. the values of the dual fields at the
+            points of the dual cells is appended, see :meth:`dofs_dual`.
 
         Notes
         -----
@@ -430,7 +530,9 @@ class SurfaceStress:
         For a :class:`~felupe.SolidBodyNearlyIncompressible`, the change of the pressure
         :math:`\Delta p = K\ \Delta v / V` and the change of the cofactor of the
         deformation gradient tensor are included. For an axisymmetric field, the change
-        of the circumferential stretch :math:`\Delta u_R / R` is included.
+        of the circumferential stretch :math:`\Delta u_R / R` is included. For a solid
+        body with mixed fields, the change of the stress tensor w.r.t. the dual fields,
+        e.g. :math:`\partial \boldsymbol{P} / \partial p\ \Delta p`, is included.
         """
 
         dim = self.dim
@@ -444,8 +546,20 @@ class SurfaceStress:
 
         # the elasticity tensor of the material model at the integration points in
         # contact, evaluated with the state variables of the last converged increment
-        x = [F[:, :, None], statevars[..., q, c][..., None, :]]
-        A = self.umat.hessian(x, **self.kwargs())[0][..., 0, :]
+        duals = [traction[f"dual{i}"][:, None] for i in range(len(self.duals))]
+        x = [F[:, :, None], *duals, statevars[..., q, c][..., None, :]]
+        hessian = self.umat.hessian(x, **self.kwargs())
+        A = hessian[0][..., 0, :]
+
+        # the changes of the stress tensor w.r.t. the dual fields (the first row of the
+        # upper triangle of the hessian), multiplied by the shape functions of the duals
+        changes = []
+        for B, h in zip(hessian[1 : 1 + len(self.duals)], self.h_duals):
+            dPdh = np.zeros((3, 3, h.shape[0], npairs))
+            if B is not None:
+                B = np.broadcast_to(B, (3, 3, 1, npairs))[..., 0, :]
+                dPdh = np.einsum("iJp,ap->iJap", B, h[:, q, c])
+            changes.append(dPdh)
 
         if self.incompressible:
             A = A + traction["pressure"] * self.area_change.gradient([F])[0]
@@ -464,7 +578,13 @@ class SurfaceStress:
                     "ip,akp->iakp", cofactor * traction["bulk"], traction["variation"]
                 )
 
-            return result.reshape(dim, self.nvars, npairs)
+            result = result.reshape(dim, self.nvars, npairs)
+
+            if changes:
+                dual = np.einsum("iJap,Jp->iap", np.concatenate(changes, axis=2), N)
+                result = np.concatenate([result, dual[:dim]], axis=1)
+
+            return result
 
         # the change of the traction vector, projected on the normal vector
         T = np.einsum("ip,iJkLp,Jp->kLp", n, A, N)
@@ -477,7 +597,13 @@ class SurfaceStress:
             normal = np.einsum("iJp,Jp,ip->p", traction["cofactor"], N, n)
             result += normal * traction["bulk"] * traction["variation"]
 
-        return result.reshape(self.nvars, npairs)
+        result = result.reshape(self.nvars, npairs)
+
+        if changes:
+            dual = np.einsum("ip,iJap,Jp->ap", n, np.concatenate(changes, axis=2), N)
+            result = np.concatenate([result, dual])
+
+        return result
 
     def position(self, pair):
         """Return the positions of the degrees of freedom of a face-pair, see
@@ -521,6 +647,43 @@ class SurfaceStress:
             axis=1,
         )
 
+    def columns(self, pair):
+        """Return the positions of the degrees of freedom of the cell of the secondary
+        surface and of the dual fields within the columns of the stiffness matrices,
+        i.e. the columns of :meth:`variation`. The degrees of freedom of the dual fields
+        are appended to those of :meth:`dofs`."""
+
+        cell = np.arange(self.nvars)
+        dual = self.nvars + pair.nvars_primary + np.arange(self.ndual)
+
+        return np.concatenate([cell, dual])
+
+    def dofs_dual(self, kinematics):
+        """Return the degrees of freedom of the dual fields of a mixed-field
+        formulation at the points of the dual cells of the faces of the secondary
+        surface, given within the field container of the contact.
+
+        Parameters
+        ----------
+        kinematics : dict
+            The contact kinematics.
+
+        Returns
+        -------
+        ndarray of shape (npairs, ndual)
+            The degrees of freedom of the dual fields.
+        """
+
+        cell = kinematics["point"] % self.ncells
+
+        return np.concatenate(
+            [
+                offset + cells[cell]
+                for offset, cells in zip(self.offsets, self.cells_duals)
+            ],
+            axis=1,
+        )
+
     def matrix(
         self,
         pair,
@@ -555,7 +718,7 @@ class SurfaceStress:
             The Nitsche parameter :math:`\gamma`.
         geometric : bool, optional
             Flag to add the geometric part of the stiffness matrix (default is True).
-        variation : ndarray of shape (dim, npoints_per_cell * dim, npairs) or None
+        variation : ndarray of shape (dim, npoints_per_cell * dim + ndual, npairs) or None
             The change of the traction vector, see :meth:`variation` with
             ``vector=True`` (default is None). If None, the change of the normal
             component of the traction vector is evaluated.
@@ -564,7 +727,8 @@ class SurfaceStress:
         -------
         ndarray of shape (nvars, nvars, npairs)
             The stiffness matrices of the face-pairs, given for the degrees of freedom
-            of :meth:`dofs`. The rows are the test- and the columns are the
+            of :meth:`dofs`, followed by those of :meth:`dofs_dual` for a solid body
+            with mixed fields. The rows are the test- and the columns are the
             trial-functions.
 
         Notes
@@ -593,7 +757,8 @@ class SurfaceStress:
         npairs = len(c)
 
         position = self.position(pair)
-        nvars = self.nvars + pair.nvars_primary
+        columns = self.columns(pair)
+        nvars = self.nvars + pair.nvars_primary + self.ndual
 
         # the stiffness matrix w.r.t. the gap, given for the points of the faces
         matrix = np.zeros((nvars, nvars, npairs))
@@ -608,11 +773,9 @@ class SurfaceStress:
         change = np.zeros((nvars, npairs))
 
         if variation is None:
-            change[: self.nvars] = self.variation(kinematics, traction, statevars)
+            change[columns] = self.variation(kinematics, traction, statevars)
         else:
-            change[: self.nvars] = np.einsum(
-                "ip,ivp->vp", kinematics["normal"], variation
-            )
+            change[columns] = np.einsum("ip,ivp->vp", kinematics["normal"], variation)
 
         if geometric:
             _, A, B = pair.variations(kinematics)
@@ -642,7 +805,7 @@ class SurfaceStress:
         results : dict
             The results of the friction law, see :meth:`ContactSurfacePair.friction()
             <felupe_contact._solidbody_contact.ContactSurfacePair.friction>`.
-        variation : ndarray of shape (dim, npoints_per_cell * dim, npairs)
+        variation : ndarray of shape (dim, npoints_per_cell * dim + ndual, npairs)
             The change of the traction vector, see :meth:`variation` with
             ``vector=True``.
         penalty : float
@@ -654,8 +817,9 @@ class SurfaceStress:
         -------
         ndarray of shape (nvars, nvars, npairs)
             The (unweighted) friction stiffness matrices of the face-pairs, given for
-            the degrees of freedom of :meth:`dofs`. The rows are the test- and the
-            columns are the trial-functions.
+            the degrees of freedom of :meth:`dofs`, followed by those of
+            :meth:`dofs_dual` for a solid body with mixed fields. The rows are the
+            test- and the columns are the trial-functions.
 
         Notes
         -----
@@ -686,7 +850,7 @@ class SurfaceStress:
         npairs = len(c)
 
         position = self.position(pair)
-        nvars = self.nvars + pair.nvars_primary
+        nvars = self.nvars + pair.nvars_primary + self.ndual
         secondary, primary = position[: pair.nvars], position[pair.nvars :]
 
         normal = kinematics["normal"]
@@ -703,7 +867,7 @@ class SurfaceStress:
 
         # the change of the traction vector and of its normal and tangential components
         change = np.zeros((dim, nvars, npairs))
-        change[:, : self.nvars] = variation
+        change[:, self.columns(pair)] = variation
         change_normal = np.einsum("ip,ivp->vp", normal, change)
 
         if geometric:
@@ -754,7 +918,10 @@ class SolidBodyContactNitsche(SolidBodyContact):
         The solid body of the secondary surface. The contact surface is created on the
         outline of the mesh of the solid body (or the faces within ``mask``). The
         normal stress of the solid body at the integration points of the contact
-        surface is used by the contact.
+        surface is used by the contact. The field container of a
+        :class:`~felupe.SolidBody` may contain mixed fields, e.g. a
+        :class:`~felupe.FieldsMixed` for a :class:`~felupe.NearlyIncompressible`
+        material.
     solid_primary : SolidBody or SolidBodyNearlyIncompressible or None, optional
         The solid body of the primary surface (default is None). If None, the secondary
         surface (or the faces within ``mask_primary`` of the same solid body) is used as
@@ -1016,11 +1183,18 @@ class SolidBodyContactNitsche(SolidBodyContact):
 
     ..  note::
 
-        Only solid bodies with a displacement field are supported, i.e. field
-        containers with mixed fields are not supported. Use a
-        :class:`~felupe.SolidBodyNearlyIncompressible` for (nearly) incompressible
-        materials. The meshes of all contact surfaces must share the points with the
-        mesh of the global field container, see :class:`~felupe_contact.SolidBodyContact`.
+        The field containers of the solid bodies may contain mixed fields with scalar
+        dual fields, e.g. the pressure and the volume ratio of a
+        :class:`~felupe.NearlyIncompressible` material or of a
+        :class:`~felupe.ThreeFieldVariation` on a :class:`~felupe.FieldsMixed`, for all
+        combinations of FElupe (e.g. Q1/P0, Q2/P0, Q2/Q1, P2/P1 and MINI). The dual
+        fields are interpolated at the integration points of the contact surfaces and
+        they are added to the field container of the contact, i.e. the contact
+        stiffness matrix contains the change of the contact tractions w.r.t. the dual
+        fields. Solid bodies with mixed fields on different field containers require
+        field containers which are merged by :func:`~felupe.field.merge`. The meshes of
+        all contact surfaces must share the points with the mesh of the global field
+        container, see :class:`~felupe_contact.SolidBodyContact`.
 
     ..  hint::
 
@@ -1029,8 +1203,8 @@ class SolidBodyContactNitsche(SolidBodyContact):
         accuracy of this stress: the stress of a coarse mesh of linear elements is not
         accurate and the stress of a :class:`~felupe.SolidBody` with a nearly
         incompressible material oscillates (volumetric locking). Use a
-        :class:`~felupe.SolidBodyNearlyIncompressible` for rubber and a finer mesh at
-        the contact surfaces or quadratic elements.
+        :class:`~felupe.SolidBodyNearlyIncompressible` or mixed fields for rubber and a
+        finer mesh at the contact surfaces or quadratic elements.
 
     ..  hint::
 
@@ -1234,6 +1408,10 @@ class SolidBodyContactNitsche(SolidBodyContact):
         ]
         self._time_steps = None
 
+        # the dual fields of solid bodies with mixed fields are added to the field
+        # container of the contact, because the contact tractions depend on them
+        self.field = self._mixed_field(solids)
+
         self.max_gap = max_gap
         if max_gap is None:
             self.max_gap = 0.5 * self.size
@@ -1257,6 +1435,50 @@ class SolidBodyContactNitsche(SolidBodyContact):
         self.stiffness = None
         self._traction = None
         self._weights = None
+
+    def _mixed_field(self, solids):
+        """Return the field container of the contact, i.e. the displacement field of
+        the contact surface, followed by the dual fields of the solid bodies with mixed
+        fields. The offsets of the dual fields are passed to the surfaces. For field
+        containers which are merged by :func:`~felupe.field.merge`, the slots of the
+        fields within the top-level field container are taken from the solid bodies."""
+
+        containers = {id(solid.field): solid.field for solid in solids}
+        containers = [c for c in containers.values() if len(c.fields) > 1]
+
+        if not containers:
+            return self.field
+
+        # the field containers which are merged by felupe.field.merge() have the
+        # top-level field container as attribute. their slots are None if the slots are
+        # equal to the positions of the fields
+        merged = [getattr(c, "x0", None) is not None for c in containers]
+
+        if len(containers) > 1 and not all(merged):
+            raise NotImplementedError(
+                "Solid bodies with mixed fields on different field containers require "
+                "field containers which are merged by `felupe.field.merge()`."
+            )
+
+        fields, slots, offsets = [self.field[0]], [0], {}
+        size = self.field[0].values.size
+
+        for container in containers:
+            positions = container.slots or list(range(len(container.fields)))
+
+            for dual, slot in zip(container.fields[1:], positions[1:]):
+                offsets[id(dual)] = size
+                size += dual.values.size
+                fields.append(dual)
+                slots.append(slot)
+
+        field = FieldContainer(fields)
+        field.slots = slots if any(merged) else None
+
+        for surface in self.surfaces:
+            surface.offsets = [offsets[id(dual)] for dual in surface.duals]
+
+        return field
 
     def _overlap(self):
         """Return the number of faces, which are shared by the secondary and the primary
@@ -1700,7 +1922,7 @@ class SolidBodyContactNitsche(SolidBodyContact):
         kinematics = self._extract(field=field, parallel=parallel)
         statevars = self.results.statevars["material"]
 
-        values, dofs = [], []
+        values, dofs, coupling = [], [], []
         for pair, surface, kin, traction, weight, sv, fr in zip(
             self.pairs,
             self.surfaces,
@@ -1744,7 +1966,53 @@ class SolidBodyContactNitsche(SolidBodyContact):
                         geometric=self.geometric_stiffness,
                     )
 
-                values.append(matrix)
+                # the columns of the dual fields of a mixed-field formulation are
+                # assembled separately, because they are not given point-wise
+                nvars = surface.nvars + pair.nvars_primary
+                values.append(matrix[:nvars, :nvars])
                 dofs.append(surface.dofs(pair, kin))
 
-        return self._assemble_matrix(values, dofs, resize=resize)
+                if surface.ndual > 0:
+                    coupling.append(
+                        (matrix[:nvars, nvars:], dofs[-1], surface.dofs_dual(kin))
+                    )
+
+        stiffness = self._assemble_matrix(values, dofs)
+
+        if len(self.field.fields) > 1:
+            stiffness = self._assemble_coupling(stiffness, coupling)
+
+        if resize is not None:
+            stiffness.resize(*resize.shape)
+
+        self.results.stiffness = stiffness
+
+        return stiffness
+
+    def _assemble_coupling(self, stiffness, coupling):
+        """Add the stiffness matrices w.r.t. the dual fields of solid bodies with mixed
+        fields to the sparse contact stiffness matrix, which is resized to the degrees
+        of freedom of the field container of the contact."""
+
+        size = sum(self.field.fieldsizes)
+        stiffness = stiffness.tocsr(copy=True)
+        stiffness.resize(size, size)
+
+        if coupling:
+            values = np.concatenate(
+                [v.transpose(2, 0, 1).ravel() for v, r, c in coupling]
+            )
+            rows = np.concatenate(
+                [np.repeat(r, c.shape[1], axis=1).ravel() for v, r, c in coupling]
+            )
+            cols = np.concatenate(
+                [np.tile(c, (1, r.shape[1])).ravel() for v, r, c in coupling]
+            )
+            stiffness = (
+                stiffness
+                + coo_matrix(
+                    (values, (rows, cols)), shape=(size, size), dtype=stiffness.dtype
+                ).tocsr()
+            )
+
+        return stiffness
