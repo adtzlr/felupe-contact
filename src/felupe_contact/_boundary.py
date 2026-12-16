@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import numpy as np
 from felupe import (
+    FieldAxisymmetric,
     FieldContainer,
     RegionBiQuadraticQuad,
     RegionBiQuadraticQuadBoundary,
@@ -157,6 +159,77 @@ def boundary_region(region, mask=None):
     )
 
 
+def remove_faces_on_axis(boundary):
+    r"""Remove the faces of an axisymmetric boundary region which lie on the axis of
+    rotation, i.e. all points of a face are located at :math:`R = 0`.
+
+    Parameters
+    ----------
+    boundary : RegionBoundary
+        A boundary region of an axisymmetric solid body. The radial coordinate
+        :math:`R` is the second coordinate of the points of the mesh.
+
+    Returns
+    -------
+    RegionBoundary
+        The boundary region without the faces on the axis of rotation. The boundary
+        region is modified inplace.
+
+    Raises
+    ------
+    ValueError
+        If all faces of the boundary region lie on the axis of rotation.
+
+    Notes
+    -----
+    A face on the axis of rotation is not a surface of the solid of revolution, it is
+    located inside the solid, i.e. the material is connected across the axis and a
+    contact is not possible on such a face. Its differential area :math:`dA = 2 \pi R\
+    dS` is zero. Faces which touch the axis of rotation by a single point are kept,
+    i.e. a contact on the axis of rotation is still possible at such a point. Their
+    integration points are located inside the faces, i.e. at :math:`R > 0`.
+
+    The radial coordinates of the points of the mesh are compared exactly with zero.
+    The points on the axis of rotation must be located at :math:`R = 0`.
+
+    Examples
+    --------
+    >>> import felupe as fem
+    >>>
+    >>> from felupe_contact._boundary import remove_faces_on_axis
+    >>>
+    >>> mesh = fem.Rectangle(n=3)
+    >>> boundary = fem.RegionQuadBoundary(mesh)
+    >>> boundary.mesh.ncells
+    8
+
+    >>> boundary = remove_faces_on_axis(boundary)
+    >>> boundary.mesh.ncells
+    6
+    """
+
+    mesh = boundary.mesh
+    keep = ~np.all(mesh.points[mesh.cells_faces, 1] == 0, axis=1)
+
+    if np.all(keep):
+        return boundary
+
+    if not np.any(keep):
+        raise ValueError(
+            "All faces of the contact surface lie on the axis of rotation (R = 0), "
+            "hence no contact is possible."
+        )
+
+    faces = mesh.copy()
+    faces.update(cells=mesh.cells[keep])
+    faces.cells_faces = mesh.cells_faces[keep]
+
+    boundary._selection = boundary._selection[keep]
+    boundary.reload(mesh=faces)
+
+    return boundary
+
+
 def contact_surface(body, mask=None):
     """Return a field container on a boundary region, i.e. a contact surface, and the
     cells of the solid body.
@@ -186,6 +259,10 @@ def contact_surface(body, mask=None):
     The displacement field of the contact surface is of the same type as the
     displacement field of the solid body, e.g. a :class:`~felupe.FieldAxisymmetric`.
     Its values are linked to the values of the displacement field of the solid body.
+
+    For an axisymmetric displacement field, the faces on the axis of rotation are
+    removed from the boundary region, see :func:`remove_faces_on_axis`. A given field
+    container on a boundary region is used as it is.
     """
 
     field = body if isinstance(body, FieldContainer) else getattr(body, "field", None)
@@ -209,10 +286,16 @@ def contact_surface(body, mask=None):
 
         return field, None
 
+    boundary = boundary_region(region, mask=mask)
+
+    # faces on the axis of rotation are located inside the solid of revolution
+    if isinstance(displacement, FieldAxisymmetric):
+        boundary = remove_faces_on_axis(boundary)
+
     surface = FieldContainer(
         [
             type(displacement)(
-                boundary_region(region, mask=mask),
+                boundary,
                 dim=displacement.dim,
                 dtype=displacement.values.dtype,
             )

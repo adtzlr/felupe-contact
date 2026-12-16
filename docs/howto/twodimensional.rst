@@ -79,7 +79,7 @@ The rotation axis of an axisymmetric field is the first axis of the mesh, i.e. :
     >>>
     >>> contact = SolidBodyContact(solid)
 
-The contact potential of an axisymmetric field is integrated on the surface of revolution, i.e. the differential area of a face is the product of its differential length and the circumference :math:`2 \pi R` of the circle at its radial coordinate. The contact is evaluated at the integration points of the faces, i.e. the faces which touch the rotation axis :math:`R = 0` are supported.
+The contact potential of an axisymmetric field is integrated on the surface of revolution, i.e. the differential area of a face is the product of its differential length and the circumference :math:`2 \pi R` of the circle at its radial coordinate. The contact is evaluated at the integration points of the faces, i.e. the faces which touch the rotation axis :math:`R = 0` are supported. The faces on the rotation axis, i.e. all points of a face are located at :math:`R = 0`, are located inside the solid of revolution. A contact is not possible on these faces, hence they are removed from the contact surfaces of a solid body. Faces which touch the rotation axis by a single point are kept.
 
 ..  pyvista-plot::
     :context:

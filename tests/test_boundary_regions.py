@@ -425,11 +425,20 @@ def test_solid_body_creates_the_boundary_region(
 
     dim = dimension(region)
     mesh = two_blocks(dim, convert)
-    kwargs = dict(penalty=100.0, max_distance=0.4)
+
+    # the smoothing is given, because the characteristic size of the faces does not
+    # contain the faces on the rotation axis of an axisymmetric solid body
+    kwargs = dict(penalty=100.0, max_distance=0.4, smoothing=0.004)
     contact, field = penetrating(mesh, field_type, cell_region, region, **kwargs)
 
     solid = fem.SolidBody(umat=fem.NeoHooke(mu=1.0, bulk=50.0), field=field)
     contact_solid = SolidBodyContact(solid, **kwargs)
+
+    # the faces on the rotation axis of an axisymmetric solid body are removed
+    faces = contact.field.region.mesh.cells_faces
+    on_axis = np.all(mesh.points[faces, 1] == 0.0, axis=1)
+    removed = on_axis.sum() if field_type is fem.FieldAxisymmetric else 0
+    assert len(contact_solid.field.region.mesh.cells_faces) == len(faces) - removed
 
     assert type(contact_solid.field.region) is region
     assert type(contact_solid.field[0]) is field_type
@@ -807,3 +816,221 @@ def test_nitsche_friction_of_different_cell_types(lower, upper):
     force = force[top].sum(axis=0)
 
     assert np.isclose(-force[0] / force[2], 0.3, rtol=0.1)
+
+
+def blocks_on_axis(convert=None):
+    """Return the mesh of two blocks (cylinders) of an axisymmetric solid body with
+    equal radii, which are stacked along the rotation axis with an initial gap of 0.02.
+    Both blocks are located on the rotation axis, i.e. some of their faces lie on the
+    rotation axis (R = 0)."""
+
+    lower = fem.Rectangle(a=(0.0, 0.0), b=(1.0, 1.0), n=(5, 7))
+    upper = fem.Rectangle(a=(1.02, 0.0), b=(1.62, 1.0), n=(5, 7))
+    mesh = fem.MeshContainer([lower, upper], merge=True).stack()
+
+    return convert_mesh(mesh, convert)
+
+
+REGIONS_ON_AXIS = [
+    pytest.param(cell_region, convert, id=cell_region.__name__)
+    for cell_region, boundary_region, face_type, convert in BOUNDARY_REGIONS
+    if dimension(boundary_region) == 2
+]
+
+
+@pytest.mark.parametrize("cell_region, convert", REGIONS_ON_AXIS)
+@pytest.mark.parametrize("field_type", [fem.FieldPlaneStrain, fem.FieldAxisymmetric])
+def test_faces_on_the_rotation_axis_are_removed(cell_region, convert, field_type):
+    """The faces on the rotation axis of an axisymmetric solid body are located inside
+    the solid of revolution, i.e. they are not a part of its contact surface. Faces
+    which touch the rotation axis by a single point are kept."""
+
+    from felupe_contact._boundary import boundary_region, contact_surface
+
+    mesh = blocks_on_axis(convert)
+    field = fem.FieldContainer([field_type(cell_region(mesh), dim=2)])
+
+    faces = boundary_region(field[0].region).mesh.cells_faces
+    radius = mesh.points[faces, 1]
+    on_axis = np.all(radius == 0.0, axis=1)
+    touching = np.any(radius == 0.0, axis=1) & ~on_axis
+
+    # each block has four faces on the rotation axis and two faces which touch it
+    assert on_axis.sum() == 8
+    assert touching.sum() == 4
+
+    surface, cells = contact_surface(field)
+    kept = surface[0].region.mesh.cells_faces
+
+    if field_type is fem.FieldAxisymmetric:
+        assert np.array_equal(kept, faces[~on_axis])
+        assert np.all(surface[0].radius > 0.0)
+    else:
+        assert np.array_equal(kept, faces)
+
+    # the region of the contact surface is evaluated on the kept faces
+    assert surface[0].region.dV.shape[1] == len(kept)
+    assert surface[0].values is field[0].values
+
+
+def test_all_faces_on_the_rotation_axis_raise_an_error():
+    "A contact surface without faces apart from the rotation axis is not possible."
+
+    from felupe_contact._boundary import contact_surface
+
+    mesh = blocks_on_axis()
+    field = fem.FieldContainer([fem.FieldAxisymmetric(fem.RegionQuad(mesh), dim=2)])
+
+    with pytest.raises(ValueError, match="rotation"):
+        contact_surface(field, mask=mesh.points[:, 1] == 0.0)
+
+
+@pytest.mark.parametrize("contact_type", ["penalty", "nitsche", "friction"])
+@pytest.mark.parametrize("cell_region, convert", REGIONS_ON_AXIS)
+def test_stiffness_of_blocks_on_the_rotation_axis(cell_region, convert, contact_type):
+    """The contact force vector and the stiffness matrix of two penetrating blocks on
+    the rotation axis of an axisymmetric solid body are evaluated without a division by
+    a zero radius. The contact zone includes the faces which touch the rotation axis.
+    The frictionless contact stiffness matrix is the tangent of the contact force
+    vector."""
+
+    import warnings
+
+    from felupe_contact import SolidBodyContactNitsche
+
+    mesh = blocks_on_axis(convert)
+    field = fem.FieldContainer([fem.FieldAxisymmetric(cell_region(mesh), dim=2)])
+    solid = fem.SolidBody(umat=fem.NeoHooke(mu=1.0, bulk=50.0), field=field)
+
+    # the upper block is compressed and it penetrates the lower block
+    x = mesh.points[:, 0]
+    upper = x > 1.01
+    rng = np.random.default_rng(seed=0)
+    field[0].values[:] = 0.002 * rng.uniform(-1, 1, size=field[0].values.shape)
+
+    # the displacements of the bubble points of a MINI element are not perturbed, their
+    # shape function is scaled by the bubble multiplier of the region
+    if hasattr(field[0].region.element, "bubble_multiplier"):
+        field[0].values[mesh.cells[:, -1]] = 0.0
+    field[0].values[upper, 0] += -0.03 - 0.05 * (x[upper] - 1.02)
+
+    # the radial displacements on the rotation axis are zero
+    field[0].values[mesh.points[:, 1] == 0.0, 1] = 0.0
+
+    if contact_type == "penalty":
+        contact = SolidBodyContact(solid, penalty=100.0, max_distance=0.4)
+    else:
+        friction = 0.3 if contact_type == "friction" else 0.0
+        contact = SolidBodyContactNitsche(solid, friction=friction, max_distance=0.4)
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*divide", category=RuntimeWarning)
+
+        force = contact.assemble.vector(field=field).toarray().ravel()
+        stiffness = contact.assemble.matrix(field=field).toarray()
+
+        assert contact.results.npoints_in_contact > 0
+        assert np.linalg.norm(force) > 0
+
+        # the faces of the contact surface which touch the rotation axis are in contact
+        pair, kinematics = contact.pairs[0], contact._kinematics[0]
+        radius = mesh.points[pair.cells_faces, 1].min(axis=1)
+        assert np.any(radius[kinematics["point"] % pair.ncells] == 0.0)
+
+        # the tangent of the friction depends on the anchors of the integration points,
+        # see the tests of the friction
+        if contact_type == "friction":
+            assert contact.results.shear[0] is not None
+            return
+
+        # central differences of the contact force vector for a subset of the dofs
+        active = np.flatnonzero(np.abs(stiffness).sum(axis=0) > 0)
+        dofs = rng.choice(active, size=min(20, len(active)), replace=False)
+
+        values = field[0].values.copy()
+        faces = [p.face.copy() for p in contact.pairs]
+        tangent = np.zeros((len(force), len(dofs)))
+
+        eps = 1e-7
+        for j, dof in enumerate(dofs):
+            for sign in (1, -1):
+                field[0].values[:] = values
+                field[0].values.ravel()[dof] += sign * eps
+
+                for p, face in zip(contact.pairs, faces):
+                    p.face[:] = face
+
+                contact._values = None
+                vector = contact.assemble.vector(field=field).toarray().ravel()
+                tangent[:, j] += sign * vector / (2 * eps)
+
+    scale = np.abs(stiffness).max()
+    assert np.abs(stiffness[:, dofs] - tangent).max() < 1e-6 * scale
+
+
+# the Newton-Raphson iterations of the biquadratic quads are sensitive to the estimated
+# contact parameters in this configuration (also for contact surfaces apart from the
+# rotation axis), i.e. their contact on the rotation axis is checked by the tangent.
+# the friction is checked by the stiffness test above, because the convergence of the
+# friction on these coarse meshes is sensitive to the round-off errors of the solver
+REGIONS_ON_AXIS_COMPRESSION = [
+    param
+    for param in REGIONS_ON_AXIS
+    if param.values[0] is not fem.RegionBiQuadraticQuad
+]
+
+
+@pytest.mark.parametrize("contact_type", ["penalty", "nitsche"])
+@pytest.mark.parametrize("cell_region, convert", REGIONS_ON_AXIS_COMPRESSION)
+def test_compression_of_blocks_on_the_rotation_axis(cell_region, convert, contact_type):
+    """Two blocks on the rotation axis of an axisymmetric solid body are compressed
+    without a division by a zero radius. The contact zone includes the faces which
+    touch the rotation axis."""
+
+    import warnings
+
+    from felupe_contact import SolidBodyContactNitsche
+
+    mesh = blocks_on_axis(convert)
+    field = fem.FieldContainer([fem.FieldAxisymmetric(cell_region(mesh), dim=2)])
+
+    if cell_region is fem.RegionTriangleMINI:
+        field = fem.FieldsMixed(cell_region(mesh), n=3, axisymmetric=True)
+        umat = fem.NearlyIncompressible(fem.NeoHooke(mu=1.0), bulk=50.0)
+    else:
+        umat = fem.NeoHooke(mu=1.0, bulk=50.0)
+
+    solid = fem.SolidBody(umat=umat, field=field)
+
+    if contact_type == "penalty":
+        contact = SolidBodyContact(solid)
+    else:
+        contact = SolidBodyContactNitsche(solid)
+
+    x = mesh.points[:, 0]
+    boundaries = {
+        "fixed": fem.Boundary(field[0], fx=0.0),
+        "clamped": fem.Boundary(field[0], fx=x.max(), skip=(1, 0)),
+        "move": fem.Boundary(field[0], fx=x.max(), skip=(0, 1)),
+    }
+    step = fem.Step(
+        items=[solid, contact],
+        ramp={boundaries["move"]: fem.math.linsteps([0, -0.05], num=5)},
+        boundaries=boundaries,
+    )
+
+    # a division by a zero radius on the rotation axis is an error
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*divide", category=RuntimeWarning)
+        fem.Job(steps=[step]).evaluate(verbose=0)
+
+    assert contact.results.npoints_in_contact > 0
+
+    # the faces of the contact surface which touch the rotation axis are in contact
+    pair, kinematics = contact.pairs[0], contact._kinematics[0]
+    radius = mesh.points[pair.cells_faces, 1].min(axis=1)
+    assert np.any(radius[kinematics["point"] % pair.ncells] == 0.0)
+
+    # the reaction force of the moved face is compressive
+    force = solid.assemble.vector(field).toarray()[: mesh.npoints * 2].reshape(-1, 2)
+    assert force[boundaries["move"].points, 0].sum() < 0
