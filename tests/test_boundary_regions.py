@@ -549,11 +549,12 @@ MIXED_PAIRS = [
 ]
 
 
-def mixed_bodies(lower, upper, mu=(5.0, 1.0)):
+def mixed_bodies(lower, upper, mu=(5.0, 1.0), kind="solid"):
     """Return the merged field and the solid bodies of a block which is placed on top
     of a bigger block, with an initial gap of 0.02 between both blocks. The blocks are
     meshed with different cell types, i.e. both blocks have their own region and their
-    fields are merged into a top-level field container."""
+    fields are merged into a top-level field container. The solid bodies are nearly
+    incompressible for ``kind="incompressible"``."""
 
     dim = 3 if lower.startswith(("hexahedron", "tetra")) else 2
     field_type = fem.Field if dim == 3 else fem.FieldPlaneStrain
@@ -569,12 +570,58 @@ def mixed_bodies(lower, upper, mu=(5.0, 1.0)):
         fields.append(fem.FieldContainer([field_type(cell_region(mesh), dim=dim)]))
 
     field = fem.field.merge(fields)
-    solids = [
-        fem.SolidBody(umat=fem.NeoHooke(mu=m, bulk=50.0 * m), field=f)
-        for f, m in zip(fields, mu)
-    ]
+
+    if kind == "incompressible":
+        solids = [
+            fem.SolidBodyNearlyIncompressible(fem.NeoHooke(mu=m), f, bulk=50.0 * m)
+            for f, m in zip(fields, mu)
+        ]
+    else:
+        solids = [
+            fem.SolidBody(umat=fem.NeoHooke(mu=m, bulk=50.0 * m), field=f)
+            for f, m in zip(fields, mu)
+        ]
 
     return field, solids
+
+
+def check_tangent(contact, field, size=25):
+    """Compare the contact stiffness matrix to central differences of the contact
+    force vector for a subset of the active degrees of freedom. Return the stiffness
+    matrix."""
+
+    values = field[0].values.copy()
+
+    force = contact.assemble.vector(field=field).toarray().ravel()
+    stiffness = contact.assemble.matrix(field=field).toarray()
+
+    assert contact.results.npoints_in_contact > 0
+    assert np.linalg.norm(force) > 0
+
+    rng = np.random.default_rng(seed=0)
+    active = np.flatnonzero(np.abs(stiffness).sum(axis=0) > 0)
+    dofs = rng.choice(active, size=min(size, len(active)), replace=False)
+    tangent = np.zeros((len(force), len(dofs)))
+
+    eps = 1e-7
+    for j, dof in enumerate(dofs):
+        for sign in (1, -1):
+            perturbed = values.copy()
+            perturbed.ravel()[dof] += sign * eps
+
+            field[0].values[:] = perturbed
+            contact._values = None
+            contact._kinematics = None
+
+            vector = contact.assemble.vector(field=field).toarray().ravel()
+            tangent[:, j] += sign * vector / (2 * eps)
+
+    field[0].values[:] = values
+    scale = np.abs(stiffness).max()
+
+    assert np.abs(stiffness[:, dofs] - tangent).max() < 1e-6 * scale
+
+    return stiffness
 
 
 @pytest.mark.parametrize("two_pass", [False, True])
@@ -595,46 +642,29 @@ def test_stiffness_is_the_tangent_for_different_cell_types(lower, upper, two_pas
     # translate the upper block downwards, the initial gap between both blocks is 0.02
     axis = field.region.mesh.dim - 1
     field[0].values[field.region.mesh.points[:, axis] > 1.0, axis] = -0.06
-    values = field[0].values.copy()
 
-    force = contact.assemble.vector().toarray().ravel()
-    stiffness = contact.assemble.matrix().toarray()
-
-    assert contact.results.npoints_in_contact > 0
-    assert np.linalg.norm(force) > 0
+    stiffness = check_tangent(contact, field)
 
     # the stiffness matrix of the contact is symmetric
     scale = np.abs(stiffness).max()
     assert np.abs(stiffness - stiffness.T).max() < 1e-10 * scale
 
-    # central differences of the contact force vector for a subset of the active dofs
-    rng = np.random.default_rng(seed=0)
-    active = np.flatnonzero(np.abs(stiffness).sum(axis=0) > 0)
-    dofs = rng.choice(active, size=min(25, len(active)), replace=False)
-    tangent = np.zeros((len(force), len(dofs)))
 
-    eps = 1e-7
-    for j, dof in enumerate(dofs):
-        for sign in (1, -1):
-            perturbed = values.copy()
-            perturbed.ravel()[dof] += sign * eps
-
-            field[0].values[:] = perturbed
-            contact._values = None
-            contact._kinematics = None
-
-            vector = contact.assemble.vector().toarray().ravel()
-            tangent[:, j] += sign * vector / (2 * eps)
-
-    assert np.abs(stiffness[:, dofs] - tangent).max() < 1e-6 * scale
-
-
+@pytest.mark.parametrize("contact_type", ["penalty", "nitsche", "nitsche-one-pass"])
 @pytest.mark.parametrize("lower, upper", MIXED_PAIRS)
-def test_compression_of_different_cell_types(lower, upper):
-    "Two blocks with different cell types are compressed by a penalty contact."
+def test_compression_of_different_cell_types(lower, upper, contact_type):
+    """Two blocks with different cell types are compressed by a penalty or a Nitsche
+    contact."""
+
+    from felupe_contact import SolidBodyContactNitsche
 
     field, solids = mixed_bodies(lower, upper)
-    contact = SolidBodyContact(solids[1], solids[0])
+
+    if contact_type == "penalty":
+        contact = SolidBodyContact(solids[1], solids[0])
+    else:
+        two_pass = contact_type == "nitsche"
+        contact = SolidBodyContactNitsche(solids[1], solids[0], two_pass=two_pass)
 
     dim = field.region.mesh.dim
     axis = dim - 1
@@ -657,21 +687,123 @@ def test_compression_of_different_cell_types(lower, upper):
 
     assert contact.results.npoints_in_contact > 0
 
-    gap = np.concatenate([g.ravel() for g in contact.results.gap])
-    assert np.all(gap < 0)
+    # the penetration is small. a Nitsche contact also considers integration points in
+    # front of the faces
+    gap = np.concatenate([g.ravel() for g in contact.results.gap if g is not None])
     assert -gap.min() < 0.01
+
+    if contact_type == "penalty":
+        assert np.all(gap < 0)
 
     # the reaction force of the moved face is compressive
     force = solids[1].assemble.vector(solids[1].field).toarray().reshape(-1, dim)
     assert force[boundaries["move"].points, axis].sum() < 0
 
 
-def test_nitsche_requires_equal_cell_types():
-    "The contact surfaces of a Nitsche contact must be of the same cell type."
+@pytest.mark.parametrize("kind", ["solid", "incompressible"])
+@pytest.mark.parametrize("friction", [0.0, 0.3])
+@pytest.mark.parametrize("two_pass", [False, True])
+@pytest.mark.parametrize("lower, upper", MIXED_PAIRS)
+def test_nitsche_stiffness_is_the_tangent_for_different_cell_types(
+    lower, upper, two_pass, friction, kind
+):
+    """The contact surfaces of a Nitsche contact may be of different cell types. The
+    contact stiffness matrix, given for the degrees of freedom of the cells of the
+    secondary surfaces, is the tangent of the contact force vector, also with
+    friction."""
 
     from felupe_contact import SolidBodyContactNitsche
 
-    field, solids = mixed_bodies("hexahedron", "tetra")
+    field, solids = mixed_bodies(lower, upper, kind=kind)
+    contact = SolidBodyContactNitsche(
+        solids[1], solids[0], max_distance=0.4, two_pass=two_pass, friction=friction
+    )
 
-    with pytest.raises(TypeError, match="cell types"):
-        SolidBodyContactNitsche(solids[1], solids[0])
+    assert len(contact.pairs) == 1 + two_pass
+
+    # translate the upper block downwards, the initial gap between both blocks is 0.02
+    dim = field.region.mesh.dim
+    upper_block = field.region.mesh.points[:, dim - 1] > 1.0
+    field[0].values[upper_block, dim - 1] = -0.06
+
+    # the converged anchors of the friction are taken from the compressed state, then
+    # the upper block is moved tangentially
+    if friction > 0:
+        contact.assemble.vector(field=field)
+        contact.results.update_statevars()
+        field[0].values[upper_block, 0] += 0.03
+
+    check_tangent(contact, field, size=20)
+
+
+@pytest.mark.parametrize("lower, upper", MIXED_PAIRS)
+def test_nitsche_stiffness_of_bodies_with_different_cell_types(lower, upper):
+    """The estimated stiffness of a body only depends on its own faces of the contact
+    surfaces, i.e. it is equal for contact surfaces of the same and of different cell
+    types."""
+
+    from felupe_contact import SolidBodyContactNitsche
+
+    def stiffness(lower, upper):
+        "Return the estimated stiffness of the lower and of the upper body."
+
+        field, solids = mixed_bodies(lower, upper)
+        contact = SolidBodyContactNitsche(solids[1], solids[0], max_distance=0.4)
+        stiffness = contact.update_stiffness()
+        pair = contact.pairs[0]
+
+        assert np.sum(np.isfinite(stiffness)) == 2
+        assert contact._overlap() == (0, False)
+
+        return stiffness[pair.body_primary[0]], stiffness[pair.body[0]]
+
+    mixed = stiffness(lower, upper)
+
+    assert np.isclose(mixed[0], stiffness(lower, lower)[0])
+    assert np.isclose(mixed[1], stiffness(upper, upper)[1])
+
+
+@pytest.mark.parametrize(
+    "lower, upper", [("hexahedron", "tetra"), ("tetra10", "hexahedron")]
+)
+def test_nitsche_friction_of_different_cell_types(lower, upper):
+    """A soft block slides on a stiff block with a different cell type. The tangential
+    force is approximately equal to the friction coefficient times the normal force.
+    The one-pass contact is recommended for gross sliding."""
+
+    from felupe_contact import SolidBodyContactNitsche
+
+    field, solids = mixed_bodies(lower, upper, mu=(50.0, 1.0))
+    contact = SolidBodyContactNitsche(
+        solids[1], solids[0], friction=0.3, two_pass=False
+    )
+
+    z = field.region.mesh.z
+    top = np.isclose(z, z.max())
+    boundaries = {
+        "fixed": fem.Boundary(field[0], fz=0.0),
+        "x": fem.Boundary(field[0], mask=top, skip=(0, 1, 1)),
+        "y": fem.Boundary(field[0], mask=top, skip=(1, 0, 1)),
+        "z": fem.Boundary(field[0], mask=top, skip=(1, 1, 0)),
+    }
+    items = [*solids, contact]
+    press = fem.Step(
+        items=items,
+        ramp={boundaries["z"]: fem.math.linsteps([0, -0.08], num=2)},
+        boundaries=boundaries,
+    )
+    move = fem.Step(
+        items=items,
+        ramp={boundaries["x"]: fem.math.linsteps([0, 0.4], num=4)},
+        boundaries=boundaries,
+    )
+    fem.Job(steps=[press, move]).evaluate(x0=field, verbose=0)
+
+    # all integration points in contact slide
+    slip = np.concatenate([s for s in contact.results.slip if s is not None])
+    assert np.all(slip)
+
+    force = solids[1].assemble.vector(solids[1].field).toarray().reshape(-1, 3)
+    force = force[top].sum(axis=0)
+
+    assert np.isclose(-force[0] / force[2], 0.3, rtol=0.1)

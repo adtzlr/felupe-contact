@@ -363,6 +363,52 @@ def sparse_matrix(values, pattern, dim, dtype=None):
     return matrix.astype(dtype or values.dtype, copy=False)
 
 
+def pad(values, dofs, dim):
+    """Pad the stiffness matrices and the degrees of freedom of face-pairs of different
+    sizes to the largest size, e.g. of contact surfaces with different cell types.
+
+    Parameters
+    ----------
+    values : list of ndarray of shape (n, n, npairs)
+        The stiffness matrices of the face-pairs, given for groups of face-pairs.
+    dofs : list of ndarray of shape (npairs, n)
+        The degrees of freedom of the face-pairs, given for groups of face-pairs and
+        numbered point-wise (``dof = point * dim + i``).
+    dim : int
+        The number of the components per point.
+
+    Returns
+    -------
+    values : list of ndarray of shape (m, m, npairs)
+        The padded stiffness matrices with the largest size ``m`` of all groups.
+    dofs : list of ndarray of shape (npairs, m)
+        The padded degrees of freedom.
+
+    Notes
+    -----
+    The rows and columns of the stiffness matrices are filled up with zeros and the
+    degrees of freedom are filled up with the degrees of freedom of the first point of a
+    face-pair. Hence, the padded entries are summed up into existing entries of the
+    sparse matrix and the degrees of freedom are still numbered point-wise.
+    """
+
+    size = max(d.shape[1] for d in dofs)
+
+    padded_values, padded_dofs = [], []
+
+    for v, d in zip(values, dofs):
+        missing = size - d.shape[1]
+
+        if missing > 0:
+            v = np.pad(v, ((0, missing), (0, missing), (0, 0)))
+            d = np.concatenate([d, np.tile(d[:, :dim], missing // dim)], axis=1)
+
+        padded_values.append(v)
+        padded_dofs.append(d)
+
+    return padded_values, padded_dofs
+
+
 def contiguous(arrays):
     """Return a dict with C-contiguous arrays.
 
@@ -3593,6 +3639,9 @@ class SolidBodyContact:
         dtype = self.field[0].values.dtype
 
         if values:
+            # the face-pairs of contact surfaces with different cell types have different
+            # numbers of degrees of freedom
+            values, dofs = pad(values, dofs, dim)
             dofs = np.concatenate(dofs)
 
             # the face-pairs in contact are often unchanged between the iterations of

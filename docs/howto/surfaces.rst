@@ -238,6 +238,35 @@ The boundary conditions are created on the merged field container, which is also
 
     The penalty stiffness is estimated for each contact surface on its own, see :ref:`how-to-convergence`. If the Newton-Raphson method doesn't converge for faces of different sizes or shapes, e.g. a coarse mesh of hexahedrons in contact with a fine mesh of quadratic tetrahedrons, decrease ``penalty_scale``.
 
-..  note::
+The contact surfaces of a :class:`~felupe_contact.SolidBodyContactNitsche` may be of different cell types too. The contact pressure is evaluated by the stress tensor of the solid body of the secondary surface on its own cells. Here, the soft top block is the secondary surface, i.e. the stress tensor is evaluated on the tetrahedrons of the top block at the integration points which are projected on the quads of the hexahedrons of the bottom block.
 
-    A :class:`~felupe_contact.SolidBodyContactNitsche` requires contact surfaces of the same cell type.
+..  pyvista-plot::
+    :context:
+
+    >>> from felupe_contact import SolidBodyContactNitsche
+    >>>
+    >>> regions = [fem.RegionHexahedron(bottom), fem.RegionTetra(top.triangulate())]
+    >>> fields = [fem.FieldContainer([fem.Field(r, dim=3)]) for r in regions]
+    >>> field = fem.field.merge(fields)
+    >>>
+    >>> solids = [
+    ...     fem.SolidBody(umat=fem.NeoHooke(mu=5.0, bulk=250.0), field=fields[0]),
+    ...     fem.SolidBody(umat=fem.NeoHooke(mu=1.0, bulk=50.0), field=fields[1]),
+    ... ]
+    >>> contact = SolidBodyContactNitsche(solids[1], solids[0], two_pass=False)
+    >>>
+    >>> boundaries = {
+    ...     "fixed": fem.Boundary(field[0], fz=0.0),
+    ...     "clamped": fem.Boundary(field[0], fz=1.62, skip=(0, 0, 1)),
+    ...     "move": fem.Boundary(field[0], fz=1.62, skip=(1, 1, 0)),
+    ... }
+    >>> step = fem.Step(
+    ...     items=[*solids, contact],
+    ...     ramp={boundaries["move"]: fem.math.linsteps([0, -0.3], num=3)},
+    ...     boundaries=boundaries,
+    ... )
+    >>> job = fem.Job(steps=[step]).evaluate(x0=field, verbose=0)
+
+..  hint::
+
+    A two-pass contact (``two_pass=True``) also evaluates the stress tensor of the hexahedrons at the integration points of the bottom block, which are projected on the triangles of the tetrahedrons. Coarse meshes of linear tetrahedrons on the primary surface may require smaller increments.

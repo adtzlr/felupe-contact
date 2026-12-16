@@ -759,7 +759,8 @@ class SolidBodyContactNitsche(SolidBodyContact):
         The solid body of the primary surface (default is None). If None, the secondary
         surface (or the faces within ``mask_primary`` of the same solid body) is used as
         primary surface, i.e. all bodies of the mesh are able to touch each other. The
-        meshes of both solid bodies must be of the same cell type.
+        meshes of both solid bodies may be of different cell types (of the same
+        dimension), e.g. a mesh of hexahedrons and a mesh of tetrahedrons.
     items : list of SolidBody or None, optional
         A list of items which are used to estimate the stiffness of the bodies, i.e.
         the Nitsche parameter and the weights of the contact tractions (default is
@@ -1202,18 +1203,6 @@ class SolidBodyContactNitsche(SolidBodyContact):
         # allowable elastic slip
         self.elastic_slip = None
 
-        # the stress tensors are evaluated on the cells of the bodies and the faces of
-        # both contact surfaces are compared, i.e. both contact surfaces require the
-        # same cell type (in contrast to the penalty contact)
-        cell_types = [f.region.mesh.cell_type for f in [self.field, self.field_primary]]
-
-        if cell_types[0] != cell_types[1]:
-            raise TypeError(
-                "The cell types of the meshes of both boundary regions must be equal "
-                f"for a Nitsche contact, got {cell_types[0]} and {cell_types[1]}. Use "
-                "a `SolidBodyContact` for contact surfaces of different cell types."
-            )
-
         # a contact surface which is also the primary surface is evaluated on both
         # surfaces of a contact zone, i.e. a second pass would count the contact
         # tractions twice
@@ -1280,6 +1269,11 @@ class SolidBodyContactNitsche(SolidBodyContact):
             np.unique(np.sort(f.region.mesh.cells_faces, axis=1), axis=0)
             for f in [self.field, self.field_primary]
         ]
+
+        # faces with different numbers of points (of different cell types) are never
+        # shared
+        if faces[0].shape[1] != faces[1].shape[1]:
+            return 0, False
 
         # the coincident faces of a bonded interface belong to different bodies. they
         # are neighbours and never in contact, i.e. they are not shared faces
@@ -1425,33 +1419,45 @@ class SolidBodyContactNitsche(SolidBodyContact):
         pair = self.pairs[0]
         diagonal = np.abs(self._diagonal())
 
-        surfaces = [(pair.cells_faces, pair.dA, pair.body)]
+        # the faces, their areas and their bodies, given for each contact surface. the
+        # faces of both contact surfaces may have different numbers of points, i.e. the
+        # contact surfaces are not concatenated
+        surfaces = [(pair.cells_faces, pair.dA.sum(axis=0), pair.body)]
 
         if pair.field_primary is not pair.field:
-            surfaces.append(
-                (pair.cells_faces_primary, pair.dA_primary, pair.body_primary)
-            )
+            faces = pair.cells_faces_primary
+            area, body = pair.dA_primary.sum(axis=0), pair.body_primary
 
-        faces = np.concatenate([s[0] for s in surfaces])
-        area = np.concatenate([s[1].sum(axis=0) for s in surfaces])
-        body = np.concatenate([s[2] for s in surfaces])
+            # faces which belong to both contact surfaces are counted once. faces of
+            # different cell types are never shared
+            if faces.shape[1] == pair.cells_faces.shape[1]:
+                both = np.sort(np.concatenate([pair.cells_faces, faces]), axis=1)
+                unique = np.unique(both, axis=0, return_inverse=True)[1].ravel()
+                secondary, primary = np.split(unique, [len(pair.cells_faces)])
+                new = ~np.isin(primary, secondary)
+                faces, area, body = faces[new], area[new], body[new]
 
-        # faces which belong to both contact surfaces are counted once
-        unique = np.unique(np.sort(faces, axis=1), axis=0, return_index=True)[1]
-        faces, area, body = faces[unique], area[unique], body[unique]
+            surfaces.append((faces, area, body))
 
-        stiffness = np.full(body.max() + 1, np.nan)
+        labels = np.unique(np.concatenate([body for faces, area, body in surfaces]))
+        stiffness = np.full(labels.max() + 1, np.nan)
 
-        for label in np.unique(body):
-            selected = body == label
-            points = np.unique(faces[selected])
+        for label in labels:
+            points, total = [], 0.0
+
+            for faces, area, body in surfaces:
+                selected = body == label
+                points.append(faces[selected].ravel())
+                total += area[selected].sum()
+
+            points = np.unique(np.concatenate(points))
 
             # the points of a bonded interface carry the stiffness of both bodies
             own = own_points(points, pair.interface)
             mean = diagonal[pair.dof[own].ravel()].mean()
-            stiffness[label] = mean * len(points) / area[selected].sum()
+            stiffness[label] = mean * len(points) / total
 
-        if not np.all(stiffness[body] > 0):
+        if not np.all(stiffness[labels] > 0):
             raise ValueError(
                 "The estimated stiffness of a body on the contact surfaces is zero, i.e. "
                 "the given `items` don't contain all solid bodies of the contact "
