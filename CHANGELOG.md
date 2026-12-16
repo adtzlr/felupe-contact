@@ -3,6 +3,8 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-16
+
 ### Added
 - Added a section about the Nitsche contact to the how-to guide *Penalty Stiffness and Convergence*. The gap of a converged state of a Nitsche contact is given by the discretization error of the normal stress on the contact surface, divided by the Nitsche parameter. A small `penalty_scale` may lead to a visible air gap, because a compressive normal stress transmits a contact pressure across a small positive gap. In contrast to a penalty contact, a smaller `penalty_scale` is not a reliable remedy for a Newton-Raphson method which doesn't converge, a cutback is recommended instead. A larger `smoothing` doesn't smooth the discretization error of the normal stress. The accuracy depends on a locking-free formulation and a refined mesh in the contact zone.
 
