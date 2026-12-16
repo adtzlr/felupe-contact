@@ -11,9 +11,9 @@ The contact constraints are enforced by a regularized penalty law. The penalty s
     >>> import felupe as fem
     >>> import numpy as np
     >>>
-    >>> from felupe_contact import SolidBodyContact
+    >>> from felupe_contact import SolidBodyContact, SolidBodyContactNitsche
     >>>
-    >>> def solve(move=-0.3, num=3, plugins=None, **kwargs):
+    >>> def solve(move=-0.3, num=3, plugins=None, nitsche=False, **kwargs):
     ...     "Press a rubber block on a bigger block and return the contact."
     ...
     ...     bottom = fem.Cube(a=(0, 0, 0), b=(1, 1, 1), n=(4, 4, 3))
@@ -22,16 +22,25 @@ The contact constraints are enforced by a regularized penalty law. The penalty s
     ...
     ...     region = fem.RegionHexahedron(mesh)
     ...     field = fem.FieldContainer([fem.Field(region, dim=3)])
-    ...     solid = fem.SolidBody(umat=fem.NeoHooke(mu=1.0, bulk=50.0), field=field)
     ...
     ...     mask = np.logical_and(mesh.z > 1.0, mesh.z < 1.1)
-    ...     secondary = fem.FieldContainer(
-    ...         [fem.Field(fem.RegionHexahedronBoundary(mesh, mask=mask), dim=3)]
-    ...     )
-    ...     primary = fem.FieldContainer(
-    ...         [fem.Field(fem.RegionHexahedronBoundary(mesh, mask=np.isclose(mesh.z, 1.0)), dim=3)]
-    ...     )
-    ...     contact = SolidBodyContact(secondary, primary, items=[solid], **kwargs)
+    ...     mask_primary = np.isclose(mesh.z, 1.0)
+    ...
+    ...     if nitsche:
+    ...         umat = fem.NeoHooke(mu=1.0)
+    ...         solid = fem.SolidBodyNearlyIncompressible(umat, field, bulk=50.0)
+    ...         contact = SolidBodyContactNitsche(
+    ...             solid, mask=mask, mask_primary=mask_primary, **kwargs
+    ...         )
+    ...     else:
+    ...         solid = fem.SolidBody(umat=fem.NeoHooke(mu=1.0, bulk=50.0), field=field)
+    ...         secondary = fem.FieldContainer(
+    ...             [fem.Field(fem.RegionHexahedronBoundary(mesh, mask=mask), dim=3)]
+    ...         )
+    ...         primary = fem.FieldContainer(
+    ...             [fem.Field(fem.RegionHexahedronBoundary(mesh, mask=mask_primary), dim=3)]
+    ...         )
+    ...         contact = SolidBodyContact(secondary, primary, items=[solid], **kwargs)
     ...
     ...     boundaries = {
     ...         "fixed": fem.Boundary(field[0], fz=0.0),
@@ -64,7 +73,7 @@ A higher penalty stiffness reduces the penetration of the contact surfaces, whic
     scale= 10.0, penetration=0.005
     scale=100.0, penetration=0.002
 
-Increase ``penalty_scale`` to reduce the penetration and decrease it if the Newton-Raphson method doesn't converge. Alternatively, the penalty stiffness may be given as contact traction per unit penetration. Then, no items are required.
+Increase ``penalty_scale`` to reduce the penetration and decrease it if the Newton-Raphson method doesn't converge. This doesn't apply to a Nitsche contact, see :ref:`Nitsche contact <how-to-convergence-nitsche>`. Alternatively, the penalty stiffness may be given as contact traction per unit penetration. Then, no items are required.
 
 ..  pyvista-plot::
     :context:
@@ -118,6 +127,45 @@ A :class:`~felupe.LinesearchPlugin` scales the Newton increments by a step lengt
 
     >>> linesearch = fem.LinesearchPlugin()
     >>> contact = solve(move=-0.45, num=1, plugins=[fem.CutbackPlugin(), linesearch])
+
+.. _how-to-convergence-nitsche:
+
+Nitsche contact
+---------------
+The Nitsche parameter :math:`\gamma` of a :class:`~felupe_contact.SolidBodyContactNitsche` is estimated like the penalty stiffness and it is multiplied by ``penalty_scale`` (default is 10.0) too. However, it has a different role. The contact pressure :math:`p_N = \left[ \lambda_N - \gamma\ g \right]_+` contains the normal stress :math:`\lambda_N` of the solid body on the contact surface. Hence, the gap of a converged state :math:`g = (\lambda_N - p_N) / \gamma` is given by the discretization error of the normal stress on the contact surface, divided by the Nitsche parameter, and not by the contact pressure. For a homogeneous stress state, the gap is zero, independent of the Nitsche parameter. In this example, the rubber block is a :class:`~felupe.SolidBodyNearlyIncompressible`, because the normal stress of linear hexahedrons with a displacement-based formulation of a nearly incompressible material is affected by volumetric locking.
+
+..  pyvista-plot::
+    :context:
+
+    >>> for penalty_scale in [1.0, 10.0, 100.0]:
+    ...     contact = solve(nitsche=True, penalty_scale=penalty_scale)
+    ...     gap = np.concatenate([g for g in contact.results.gap if g is not None])
+    ...     print(
+    ...         f"scale={penalty_scale:5.1f}, penetration={-gap.min():.3f}, "
+    ...         f"air gap={gap.max() > 0}"
+    ...     )
+    scale=  1.0, penetration=0.024, air gap=True
+    scale= 10.0, penetration=0.004, air gap=False
+    scale=100.0, penetration=0.001, air gap=False
+
+The faces of this coarse mesh with the sharp edges of the rubber block lead to a considerable discretization error of the normal stress, i.e. the penetration still decreases with the Nitsche parameter. The sign of the discretization error may also be positive: a Nitsche contact is active as long as :math:`g < \lambda_N / \gamma`, i.e. a compressive normal stress transmits a contact pressure across a small positive gap. For a small Nitsche parameter, this leads to a visible air gap between the contact surfaces. The positive gaps are limited by ``max_gap`` (default is half of the characteristic size of the faces).
+
+Keep the default value of ``penalty_scale`` or increase it moderately to reduce the gaps, a very large value deteriorates the condition of the stiffness matrix. In contrast to a penalty contact, a smaller ``penalty_scale`` is not a reliable remedy for a Newton-Raphson method which doesn't converge. The Nitsche parameter must scale with the stiffness of the solid body, otherwise the discretization error of the normal stress dominates the decision whether an integration point is in contact. Instead, add a :class:`~felupe.CutbackPlugin` (and a :class:`~felupe.LinesearchPlugin`) to the job, like for a penalty contact.
+
+..  pyvista-plot::
+    :context:
+
+    >>> cutback = fem.CutbackPlugin()
+    >>> contact = solve(nitsche=True, move=-0.45, num=1, plugins=[cutback])
+    >>>
+    >>> cutback.cutbacks
+    [0, 1]
+
+The regularization of the contact pressure is active by default (``smoothing`` is one percent of the characteristic size of the faces). Its transition zone is given w.r.t. the effective penetration :math:`s = \lambda_N / \gamma - g`, i.e. a larger value of ``smoothing`` doesn't smooth the discretization error of the normal stress. It increases the penetration within the transition zone, which is at most :math:`4 \delta / 27`, but it is not a general remedy for a Newton-Raphson method which doesn't converge.
+
+..  note::
+
+    The accuracy of a Nitsche contact depends on the accuracy of the normal stress on the contact surface. A formulation without volumetric locking, e.g. a :class:`~felupe.SolidBodyNearlyIncompressible`, mixed fields (:class:`~felupe.FieldsMixed`) or quadratic cells, and a refined mesh in the contact zone reduce the gaps of a Nitsche contact.
 
 ..  hint::
 
