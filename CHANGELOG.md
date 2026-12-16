@@ -9,6 +9,10 @@ All notable changes to this project will be documented in this file. The format 
 
 ### Changed
 - The change of the traction vector `SurfaceStress.variation()` and the stiffness matrices `SurfaceStress.matrix()` and `SurfaceStress.matrix_friction()` contain the columns of the dual fields of a solid body with mixed fields.
+- The estimated parameters of a contact of an axisymmetric solid body on the rotation axis are evaluated without the faces on the rotation axis: the characteristic size of the faces (the default smoothing and elastic slip), the estimated penalty stiffness of `SolidBodyContact` and the stiffness of the bodies of `SolidBodyContactNitsche` (the Nitsche parameter and the weights of a two-pass contact). The points of these faces, which are not located on any other face, are not points of the contact surfaces anymore.
+
+### Fixed
+- The faces on the rotation axis of an axisymmetric solid body, i.e. all points of a face are located at `R = 0`, are removed from the contact surfaces which are created on the region of the solid body by `SolidBodyContact` and `SolidBodyContactNitsche`. These faces are located inside the solid of revolution, i.e. the material is connected across the rotation axis and a contact is not possible. Their differential area `dA = 2 π R dS` was already zero, but the deformation gradient tensor of `SolidBodyContactNitsche` was evaluated at all integration points of the contact surfaces, which led to a `RuntimeWarning` (`invalid value encountered in divide`) by the circumferential stretch `1 + u_R / R` at `R = 0`. Faces which touch the rotation axis by a single point are kept, i.e. a contact on the rotation axis is still possible at such a point. Their integration points are located at `R > 0`. A given field container on a boundary region is used as it is.
 
 ## [0.5.0] - 2026-12-16
 
