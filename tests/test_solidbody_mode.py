@@ -503,6 +503,13 @@ def test_boundary_regions(region, boundary):
     if "Quadratic" in region.__name__ and mesh.cell_type in ["triangle", "tetra"]:
         mesh = mesh.add_midpoints_edges()
 
+    # the bubble points of the MINI elements
+    if region is fem.RegionTriangleMINI:
+        mesh = mesh.add_midpoints_faces()
+
+    if region is fem.RegionTetraMINI:
+        mesh = mesh.add_midpoints_volumes()
+
     mask = mesh.points[:, 0] > 0.9
 
     assert type(boundary_region(region(mesh))) is boundary
@@ -523,12 +530,29 @@ def test_boundary_region_of_a_subclass():
 
 
 def test_boundary_region_of_an_unsupported_region():
-    "No boundary region is available for a tetrahedral MINI region."
+    "No boundary region is available for a region with constant shape functions."
+
+    with pytest.raises(NotImplementedError, match="RegionConstantHexahedron"):
+        boundary_region(fem.RegionConstantHexahedron(fem.Cube(n=3)))
+
+
+@pytest.mark.parametrize("bubble_multiplier", [0.1, 0.5])
+def test_boundary_region_of_a_mini_region(bubble_multiplier):
+    """The boundary region of a MINI region keeps the bubble point of a cell and the
+    scale of its bubble function, the faces are linear triangles."""
 
     mesh = fem.Cube(n=3).triangulate().add_midpoints_volumes()
+    region = fem.RegionTetraMINI(mesh, bubble_multiplier=bubble_multiplier)
+    boundary = boundary_region(region)
 
-    with pytest.raises(NotImplementedError, match="RegionTetraMINI"):
-        boundary_region(fem.RegionTetraMINI(mesh))
+    assert type(boundary) is fem.RegionTetraMINIBoundary
+    assert boundary.element.bubble_multiplier == bubble_multiplier
+    assert boundary.mesh.cells.shape[1] == 5
+    assert boundary.mesh.cells_faces.shape[1] == 3
+    assert boundary.quadrature.npoints == 3
+
+    # the shape function of the bubble point is zero on the faces
+    assert np.allclose(boundary.h[-1], 0.0)
 
 
 def test_contact_surface_of_a_boundary_region():

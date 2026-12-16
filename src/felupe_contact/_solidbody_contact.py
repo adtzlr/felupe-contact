@@ -2682,6 +2682,9 @@ class SolidBodyContact:
         *   - :class:`~felupe.RegionQuadraticTriangle`
             - :class:`~felupe.RegionQuadraticTriangleBoundary`
             - ``line3``
+        *   - :class:`~felupe.RegionTriangleMINI`
+            - :class:`~felupe.RegionTriangleMINIBoundary`
+            - ``line``
         *   - :class:`~felupe.RegionHexahedron`
             - :class:`~felupe.RegionHexahedronBoundary`
             - ``quad``
@@ -2697,6 +2700,9 @@ class SolidBodyContact:
         *   - :class:`~felupe.RegionQuadraticTetra`
             - :class:`~felupe.RegionQuadraticTetraBoundary`
             - ``triangle6``
+        *   - :class:`~felupe.RegionTetraMINI`
+            - :class:`~felupe.RegionTetraMINIBoundary`
+            - ``triangle``
 
     In 2d, the out-of-plane behaviour is defined by the type of the displacement field:
     a :class:`~felupe.FieldPlaneStrain` or a :class:`~felupe.FieldAxisymmetric` is

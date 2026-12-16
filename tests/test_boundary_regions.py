@@ -10,7 +10,7 @@ from felupe_contact._boundary import BOUNDARY_QUADRATURES
 # the boundary regions of FElupe with their cell-region, the cell type of the faces and
 # the keyword arguments which convert a linear mesh into the mesh of the region. a mesh
 # of triangles or tetrahedrons is created by `triangulate`, its midpoints of the edges
-# are added by `midpoints`
+# are added by `midpoints` and the bubble points of the MINI elements by `bubbles`
 BOUNDARY_REGIONS = [
     (fem.RegionQuad, fem.RegionQuadBoundary, "line", {}),
     (
@@ -52,6 +52,18 @@ BOUNDARY_REGIONS = [
         "triangle6",
         dict(triangulate=True, midpoints=True),
     ),
+    (
+        fem.RegionTriangleMINI,
+        fem.RegionTriangleMINIBoundary,
+        "line",
+        dict(triangulate=True, bubbles=True),
+    ),
+    (
+        fem.RegionTetraMINI,
+        fem.RegionTetraMINIBoundary,
+        "triangle",
+        dict(triangulate=True, bubbles=True),
+    ),
 ]
 
 
@@ -75,6 +87,13 @@ def convert_mesh(mesh, convert=None):
 
         if convert.pop("midpoints", False):
             mesh = mesh.add_midpoints_edges()
+
+        # the bubble point of a MINI element is located at the center of a cell
+        if convert.pop("bubbles", False):
+            if mesh.dim == 2:
+                mesh = mesh.add_midpoints_faces()
+            else:
+                mesh = mesh.add_midpoints_volumes()
 
     return fem.mesh.convert(mesh, **convert) if convert else mesh
 
@@ -291,6 +310,11 @@ REGIONS_2D = [
         fem.RegionQuadraticTriangleBoundary,
         dict(triangulate=True, midpoints=True),
     ),
+    (
+        fem.RegionTriangleMINI,
+        fem.RegionTriangleMINIBoundary,
+        dict(triangulate=True, bubbles=True),
+    ),
 ]
 
 
@@ -347,6 +371,11 @@ REGIONS_3D = [
         fem.RegionQuadraticTetra,
         fem.RegionQuadraticTetraBoundary,
         dict(triangulate=True, midpoints=True),
+    ),
+    (
+        fem.RegionTetraMINI,
+        fem.RegionTetraMINIBoundary,
+        dict(triangulate=True, bubbles=True),
     ),
 ]
 
@@ -428,6 +457,12 @@ SIMPLEX_REGIONS = [
     ),
     (fem.RegionTetra, dict(triangulate=True), fem.Field),
     (fem.RegionQuadraticTetra, dict(triangulate=True, midpoints=True), fem.Field),
+    (
+        fem.RegionTriangleMINI,
+        dict(triangulate=True, bubbles=True),
+        fem.FieldPlaneStrain,
+    ),
+    (fem.RegionTetraMINI, dict(triangulate=True, bubbles=True), fem.Field),
 ]
 
 
