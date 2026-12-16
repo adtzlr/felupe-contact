@@ -386,10 +386,10 @@ class SurfaceStress:
 
         return contiguous(result)
 
-    def variation(self, kinematics, traction, statevars):
-        r"""Return the change of the normal component of the traction vector w.r.t. the
-        displacements of the points of the cells of the faces, evaluated for a fixed
-        outward unit normal vector of the primary surface.
+    def variation(self, kinematics, traction, statevars, vector=False):
+        r"""Return the change of the normal component of the traction vector (or of the
+        traction vector) w.r.t. the displacements of the points of the cells of the
+        faces, evaluated for a fixed outward unit normal vector of the primary surface.
 
         Parameters
         ----------
@@ -400,11 +400,18 @@ class SurfaceStress:
             :meth:`traction`.
         statevars : ndarray
             The state variables of the material model of the last converged increment.
+        vector : bool, optional
+            Flag to return the change of the traction vector :math:`\Delta \left(
+            \boldsymbol{P} \boldsymbol{N} \right)` instead of the change of its normal
+            component (default is False), e.g. for the tangential tractions of the
+            friction.
 
         Returns
         -------
         ndarray of shape (npoints_per_cell * dim, npairs)
-            The change of the normal component of the traction vector.
+            The change of the normal component of the traction vector. With
+            ``vector=True``, the change of the traction vector of shape ``(dim,
+            npoints_per_cell * dim, npairs)`` is returned.
 
         Notes
         -----
@@ -442,6 +449,22 @@ class SurfaceStress:
 
         if self.incompressible:
             A = A + traction["pressure"] * self.area_change.gradient([F])[0]
+
+        if vector:
+            # the change of the traction vector (in-plane components)
+            T = np.einsum("iJkLp,Jp->ikLp", A[:dim], N)
+            result = np.einsum("ikLp,aLp->iakp", T[:, :dim, :dim], self.dhdX[..., q, c])
+
+            if self.axisymmetric:
+                result[:, :, 1] += T[:, None, 2, 2] * self.h[:, q] / self.radius[q, c]
+
+            if self.incompressible:
+                cofactor = np.einsum("iJp,Jp->ip", traction["cofactor"][:dim], N)
+                result += np.einsum(
+                    "ip,akp->iakp", cofactor * traction["bulk"], traction["variation"]
+                )
+
+            return result.reshape(dim, self.nvars, npairs)
 
         # the change of the traction vector, projected on the normal vector
         T = np.einsum("ip,iJkLp,Jp->kLp", n, A, N)
@@ -508,6 +531,7 @@ class SurfaceStress:
         dpressure,
         penalty,
         geometric=True,
+        variation=None,
     ):
         r"""Return the contact stiffness matrices of the face-pairs of a Nitsche
         contact.
@@ -531,6 +555,10 @@ class SurfaceStress:
             The Nitsche parameter :math:`\gamma`.
         geometric : bool, optional
             Flag to add the geometric part of the stiffness matrix (default is True).
+        variation : ndarray of shape (dim, npoints_per_cell * dim, npairs) or None
+            The change of the traction vector, see :meth:`variation` with
+            ``vector=True`` (default is None). If None, the change of the normal
+            component of the traction vector is evaluated.
 
         Returns
         -------
@@ -578,7 +606,13 @@ class SurfaceStress:
         b[position] = np.concatenate(pair.variations_gap(kinematics))
 
         change = np.zeros((nvars, npairs))
-        change[: self.nvars] = self.variation(kinematics, traction, statevars)
+
+        if variation is None:
+            change[: self.nvars] = self.variation(kinematics, traction, statevars)
+        else:
+            change[: self.nvars] = np.einsum(
+                "ip,ivp->vp", kinematics["normal"], variation
+            )
 
         if geometric:
             _, A, B = pair.variations(kinematics)
@@ -590,11 +624,129 @@ class SurfaceStress:
 
         return matrix
 
+    def matrix_friction(
+        self, pair, kinematics, traction, results, variation, penalty, geometric=True
+    ):
+        r"""Return the friction stiffness matrices of the face-pairs of a Nitsche
+        contact.
+
+        Parameters
+        ----------
+        pair : ContactSurfacePair
+            The surface pair.
+        kinematics : dict
+            The contact kinematics.
+        traction : dict
+            The traction vectors at the integration points in contact, see
+            :meth:`traction`.
+        results : dict
+            The results of the friction law, see :meth:`ContactSurfacePair.friction()
+            <felupe_contact._solidbody_contact.ContactSurfacePair.friction>`.
+        variation : ndarray of shape (dim, npoints_per_cell * dim, npairs)
+            The change of the traction vector, see :meth:`variation` with
+            ``vector=True``.
+        penalty : float
+            The Nitsche parameter :math:`\gamma`.
+        geometric : bool, optional
+            Flag to add the geometric part of the stiffness matrix (default is True).
+
+        Returns
+        -------
+        ndarray of shape (nvars, nvars, npairs)
+            The (unweighted) friction stiffness matrices of the face-pairs, given for
+            the degrees of freedom of :meth:`dofs`. The rows are the test- and the
+            columns are the trial-functions.
+
+        Notes
+        -----
+        The trial tangential traction :math:`\boldsymbol{t}_t^{trial} = \gamma\
+        \boldsymbol{e} - \boldsymbol{\lambda}_T` contains the tangential part of the
+        traction vector of the solid body, see Eq. :eq:`nitsche-traction-tangential`.
+        Its change contains the change of the traction vector w.r.t. the displacements
+        of the points of the cell of the face, see :meth:`variation`, and the change of
+        the outward unit normal vector :math:`\Delta \boldsymbol{n}` of the primary
+        surface.
+
+        ..  math::
+            :label: nitsche-traction-tangential-change
+
+            \Delta \boldsymbol{\lambda}_T = \Delta \left( \boldsymbol{P}
+                \boldsymbol{N} \right) - \boldsymbol{n}\ \Delta \lambda_N
+                - \lambda_N\ \Delta \boldsymbol{n}
+
+        The Coulomb limit :math:`\mu\ p_N` of a sliding integration point depends on
+        the change of the contact pressure, see Eq. :eq:`nitsche-pressure-change`.
+        Otherwise, the stiffness matrix is evaluated like the one of the penalty
+        friction, see :meth:`ContactSurfacePair.matrix_friction()
+        <felupe_contact._solidbody_contact.ContactSurfacePair.matrix_friction>`.
+        """
+
+        dim = self.dim
+        q, c = np.divmod(kinematics["point"], pair.ncells)
+        npairs = len(c)
+
+        position = self.position(pair)
+        nvars = self.nvars + pair.nvars_primary
+        secondary, primary = position[: pair.nvars], position[pair.nvars :]
+
+        normal = kinematics["normal"]
+        vector = traction["vector"][:dim]
+
+        def expand(values):
+            "Expand the columns of the face-pair to the columns of :meth:`dofs`."
+            expanded = np.zeros((*values.shape[:-2], nvars, npairs))
+            expanded[..., position, :] = values
+            return expanded
+
+        E, b, Xi, N = pair.variations_slip(kinematics, results, geometric=geometric)
+        E, b = expand(E), expand(b)
+
+        # the change of the traction vector and of its normal and tangential components
+        change = np.zeros((dim, nvars, npairs))
+        change[:, : self.nvars] = variation
+        change_normal = np.einsum("ip,ivp->vp", normal, change)
+
+        if geometric:
+            N = expand(N)
+            change_normal += np.einsum("ip,ivp->vp", vector, N)
+
+        change_tangential = change - normal[:, None] * change_normal
+
+        if geometric:
+            change_tangential -= traction["normal"] * N
+
+        # the change of the trial tangential traction and of the contact pressure
+        trial = (
+            results["stiffness"] * E
+            + results["e"][:, None] * (results["dstiffness"] * b)
+            - change_tangential
+        )
+        pressure = results["dpressure"] * (b - change_normal / penalty)
+
+        T = pair.variations_friction(results, trial, pressure)
+
+        # the rows of the secondary (test) and of the primary surface
+        matrix = np.zeros((nvars, nvars, npairs))
+        matrix[secondary] = np.einsum("ap,ivp->aivp", pair.h[:, q], T).reshape(
+            pair.nvars, nvars, npairs
+        )
+        matrix[primary] = -np.einsum("ap,ivp->aivp", kinematics["h"], T).reshape(
+            pair.nvars_primary, nvars, npairs
+        )
+
+        # the change of the shape functions of the primary surface at the projection
+        if geometric:
+            matrix[np.ix_(primary, position)] -= np.einsum(
+                "aJp,ip,Jvp->aivp", kinematics["dhdr"], results["traction"], Xi
+            ).reshape(pair.nvars_primary, -1, npairs)
+
+        return pair.weight * pair.dA[q, c] * matrix
+
 
 class SolidBodyContactNitsche(SolidBodyContact):
-    r"""A frictionless contact between the surfaces of solid bodies, enforced by
-    Nitsche's method, formulated for three-dimensional, plane strain and axisymmetric
-    problems.
+    r"""A contact between the surfaces of solid bodies with optional Coulomb friction,
+    enforced by Nitsche's method, formulated for three-dimensional, plane strain and
+    axisymmetric problems.
 
     Parameters
     ----------
@@ -668,6 +820,19 @@ class SolidBodyContactNitsche(SolidBodyContact):
     mask_primary : ndarray of bool or None, optional
         A mask of the points of the mesh of the primary solid body, see ``mask``
         (default is None).
+    friction : float, optional
+        The Coulomb friction coefficient :math:`\mu` (default is 0.0). A friction
+        coefficient of zero is a frictionless contact. An infinite friction coefficient,
+        e.g. ``np.inf``, prevents sliding (rough contact). The tangential contact
+        tractions contain the tangential stress of the solid body, see Eq.
+        :eq:`nitsche-traction-tangential`.
+    penalty_tangential : float or None, optional
+        The tangential Nitsche parameter :math:`\gamma_T` as tangential traction per
+        unit elastic slip (default is None). If None, the Nitsche parameter
+        :math:`\gamma` is used. A sticking contact zone is consistent for every
+        tangential Nitsche parameter, i.e. it only affects the elastic slip of the
+        discrete solution and the convergence of the Newton-Raphson method. Decrease it
+        if the transition from sticking to sliding does not converge.
 
     Attributes
     ----------
@@ -683,7 +848,9 @@ class SolidBodyContactNitsche(SolidBodyContact):
     results : Results
         The results of the contact, e.g. the gap, the contact pressure and the normal
         component of the traction vector of the solid body (``traction``) at the
-        integration points in contact.
+        integration points in contact. For a frictional contact, the tangential contact
+        tractions (``shear``) and the masks of the sliding integration points
+        (``slip``) are included, see :class:`~felupe_contact.SolidBodyContact`.
 
     Notes
     -----
@@ -798,6 +965,54 @@ class SolidBodyContactNitsche(SolidBodyContact):
     :class:`~felupe.SolidBodyNearlyIncompressible`, the cell-wise constant pressure of
     the solid body is included in the stress tensor.
 
+    With a positive friction coefficient :math:`\mu`, the tangential contact traction
+    :math:`\boldsymbol{t}_T` contains the tangential part :math:`\boldsymbol{\lambda}_T`
+    of the traction vector of the solid body, see Eq.
+    :eq:`nitsche-traction-tangential`, like the contact pressure contains its normal
+    component [2]_. The elastic slip :math:`\boldsymbol{e}` is the tangential part of
+    the relative position of an integration point and its anchor (stick point) on the
+    primary surface, see Eq. :eq:`friction-slip`. The anchors and their return mapping
+    are those of the friction of :class:`~felupe_contact.SolidBodyContact`, see
+    :meth:`ContactSurfacePair.friction()
+    <felupe_contact._solidbody_contact.ContactSurfacePair.friction>`. The trial
+    tangential traction is projected on the Coulomb limit :math:`\mu\ p_N` of the
+    Nitsche contact pressure.
+
+    ..  math::
+        :label: nitsche-traction-tangential
+
+        \boldsymbol{t}_T &= \begin{cases}
+            \boldsymbol{t}_T^{trial} & |\boldsymbol{t}_T^{trial}| \le \mu\ p_N
+                \quad \text{(stick)} \\
+            \mu\ p_N\ \dfrac{\boldsymbol{t}_T^{trial}}{|\boldsymbol{t}_T^{trial}|}
+                & \text{else} \quad \text{(slide)}
+        \end{cases}
+
+        \boldsymbol{t}_T^{trial} &= \boldsymbol{\lambda}_T - \gamma_T\ \boldsymbol{e}
+        \quad \text{with} \quad \boldsymbol{\lambda}_T = \left( \boldsymbol{1} -
+            \boldsymbol{n} \otimes \boldsymbol{n} \right) \boldsymbol{P}
+            \boldsymbol{N}
+
+    The tangential contact traction acts on the secondary surface and, equal and
+    opposite, on the projected point of the primary surface. It is weighted like the
+    contact pressure, see Eq. :eq:`nitsche-weights`. At the exact solution, the
+    tangential contact traction of a sticking contact zone is equal to the tangential
+    stress of the solid body and the elastic slip is zero, independent of the
+    tangential Nitsche parameter :math:`\gamma_T`. At the discrete solution, the
+    elastic slip :math:`\boldsymbol{e} = (\boldsymbol{\lambda}_T - \boldsymbol{t}_T)
+    / \gamma_T` is given by the discretization error of the stress at the contact
+    surface, i.e. it doesn't grow with the tangential contact traction like the
+    elastic slip of a penalty friction. For a homogeneous stress state on matching
+    meshes, the gap and the elastic slip are zero (patch test). A sliding integration
+    point is relocated on the Coulomb limit, i.e. its anchor is moved to
+    :math:`\boldsymbol{e}_{ref} = (\boldsymbol{t}_T + \boldsymbol{\lambda}_T) /
+    \gamma_T` behind the projected point. In contrast to the slip increment of [2]_,
+    the elastic slip is evaluated w.r.t. the anchors, which are kept for sticking
+    integration points. Hence, a sticking contact zone does not creep under a
+    constant load. The consistent stiffness matrix contains the change of the
+    tangential stress of the solid body, see :meth:`SurfaceStress.matrix_friction()
+    <felupe_contact._nitsche.SurfaceStress.matrix_friction>`.
+
     ..  note::
 
         Only solid bodies with a displacement field are supported, i.e. field
@@ -823,6 +1038,20 @@ class SolidBodyContactNitsche(SolidBodyContact):
         stiffness of each body is estimated from the given ``items``, i.e. if a single
         solid body with different materials is given, its stiffness matrix contains the
         stiffness of all bodies of the mesh.
+
+    ..  hint::
+
+        A frictional contact is path-dependent and the transition from sticking to
+        sliding of a whole contact zone (gross sliding) is the most demanding part for
+        the Newton-Raphson method. Add a :class:`~felupe.CutbackPlugin` or decrease the
+        tangential Nitsche parameter ``penalty_tangential``, e.g. to a tenth of the
+        Nitsche parameter. For large sliding of a soft body on a stiff body, use
+        ``two_pass=False`` with the soft body as secondary surface: the edges of the
+        soft body roll over and the integration points of the stiff surface penetrate
+        the side faces of the soft body. The contact tractions of these integration
+        points are weighted by the small weight of the stiff body, i.e. their
+        penetration is large and they distort the contact forces. See
+        :ref:`how-to-friction` for an example.
 
     Examples
     --------
@@ -940,6 +1169,8 @@ class SolidBodyContactNitsche(SolidBodyContact):
         geometric_stiffness=True,
         mask=None,
         mask_primary=None,
+        friction=0.0,
+        penalty_tangential=None,
     ):
         solids = [solid] if solid_primary is None else [solid, solid_primary]
 
@@ -962,7 +1193,14 @@ class SolidBodyContactNitsche(SolidBodyContact):
             geometric_stiffness=geometric_stiffness,
             mask=mask,
             mask_primary=mask_primary,
+            friction=friction,
+            penalty_tangential=penalty_tangential,
         )
+
+        # the tangential traction of a sticking integration point is given by the
+        # Nitsche parameter and the stress of the solid body, i.e. there is no
+        # allowable elastic slip
+        self.elastic_slip = None
 
         # the stress tensors are evaluated on the cells of the bodies and the faces of
         # both contact surfaces are compared, i.e. both contact surfaces require the
@@ -1016,6 +1254,15 @@ class SolidBodyContactNitsche(SolidBodyContact):
         self.results.statevars["material"] = [
             surface.statevars() for surface in self.surfaces
         ]
+
+        # the anchors of the friction, given for the (remaining) surface pairs
+        if self.friction > 0:
+            self.results.statevars["face"] = [
+                np.full(pair.dV.size, -1) for pair in self.pairs
+            ]
+            self.results.statevars["coordinates"] = [
+                np.zeros((pair.dim - 1, pair.dV.size)) for pair in self.pairs
+            ]
         self.results.traction = []
 
         self.stiffness = None
@@ -1049,8 +1296,14 @@ class SolidBodyContactNitsche(SolidBodyContact):
         penalty = f"  Nitsche parameter: {self.penalty}"
         smoothing = f"  Smoothing: {self.smoothing}"
         contact = f"  Integration points in contact: {self.results.npoints_in_contact}"
+        lines = [header, penalty, smoothing, contact]
 
-        return "\n".join([header, penalty, smoothing, contact])
+        if self.friction > 0:
+            nslip = sum([0 if s is None else int(s.sum()) for s in self.results.slip])
+            lines.insert(3, f"  Friction coefficient: {self.friction}")
+            lines.append(f"  Integration points sliding: {nslip}")
+
+        return "\n".join(lines)
 
     def checkpoint(self):
         """Return a checkpoint of the state of the contact search, of the state
@@ -1128,6 +1381,34 @@ class SolidBodyContactNitsche(SolidBodyContact):
         dpressure[closed] = -penalty
 
         return pressure, dpressure
+
+    def tangential_penalty(self, pressure, dpressure):
+        r"""Return the tangential Nitsche parameter of the friction and its derivative
+        w.r.t. the gap, see Eq. :eq:`nitsche-traction-tangential`.
+
+        Parameters
+        ----------
+        pressure : ndarray
+            The contact pressure.
+        dpressure : ndarray
+            The derivative of the contact pressure w.r.t. the gap.
+
+        Returns
+        -------
+        stiffness : ndarray
+            The tangential Nitsche parameter :math:`\gamma_T` as tangential traction
+            per unit elastic slip, i.e. ``penalty_tangential`` or, if None, the Nitsche
+            parameter :math:`\gamma`.
+        dstiffness : ndarray
+            The derivative of the tangential Nitsche parameter w.r.t. the gap (zero).
+        """
+
+        stiffness = self.penalty_tangential
+
+        if stiffness is None:
+            stiffness = self.penalty
+
+        return np.full_like(pressure, stiffness), np.zeros_like(pressure)
 
     def update_stiffness(self):
         r"""Estimate and update the stiffness of the bodies on the contact surfaces,
@@ -1261,8 +1542,11 @@ class SolidBodyContactNitsche(SolidBodyContact):
         statevars = self.results.statevars["material"]
 
         kinematics, tractions, weights, material = [], [], [], []
+        friction, faces, coordinates = [], [], []
 
-        for pair, surface, sv in zip(self.pairs, self.surfaces, statevars):
+        for i, (pair, surface, sv) in enumerate(
+            zip(self.pairs, self.surfaces, statevars)
+        ):
             kin = pair.kinematics(
                 x=x,
                 max_distance=self.max_distance,
@@ -1300,14 +1584,27 @@ class SolidBodyContactNitsche(SolidBodyContact):
             tractions.append(traction)
             weights.append(weight)
 
+            if self.friction > 0:
+                fr, face, xi = self._evaluate_friction(i, pair, kin, traction, x)
+                friction.append(fr)
+                faces.append(face)
+                coordinates.append(xi)
+            else:
+                friction.append(None)
+
         self._kinematics = kinematics
         self._traction = tractions
         self._weights = weights
+        self._friction = friction
         self._values = values.copy()
         self._state = self.results.statevars
         self._time_steps = time_steps
 
         self.results._statevars = {"points": x, "material": material}
+
+        if self.friction > 0:
+            self.results._statevars["face"] = faces
+            self.results._statevars["coordinates"] = coordinates
 
         self.results.gap = [None if k is None else k["gap"] for k in kinematics]
         self.results.traction = [None if t is None else t["normal"] for t in tractions]
@@ -1318,10 +1615,54 @@ class SolidBodyContactNitsche(SolidBodyContact):
         self.results.npoints_in_contact = sum(
             [0 if k is None else len(k["gap"]) for k in kinematics]
         )
-        self.results.shear = [None] * len(self.pairs)
-        self.results.slip = [None] * len(self.pairs)
+        self.results.shear = [
+            None if fr is None else -fr["traction"] for fr in friction
+        ]
+        self.results.slip = [None if fr is None else fr["slide"] for fr in friction]
 
         return self._kinematics
+
+    def _evaluate_friction(self, index, pair, kinematics, traction, x):
+        """Evaluate the tangential tractions of the friction of a surface pair by a
+        return mapping from the converged anchors, see
+        :meth:`ContactSurfacePair.friction()
+        <felupe_contact._solidbody_contact.ContactSurfacePair.friction>`. The
+        tangential part of the traction vector of the solid body is subtracted from the
+        trial tangential traction. Return the results of the friction law and the trial
+        anchors of all integration points of the secondary surface."""
+
+        face = np.full(pair.dV.size, -1)
+        coordinates = np.zeros((pair.dim - 1, pair.dV.size))
+
+        if kinematics is None:
+            return None, face, coordinates
+
+        statevars = self.results.statevars
+        pressure, dpressure = self.pressure(kinematics["gap"], traction["normal"])
+
+        # the tangential part of the traction vector of the solid body
+        normal = kinematics["normal"]
+        stress = traction["vector"][: pair.dim] - traction["normal"] * normal
+
+        results = pair.friction(
+            kinematics=kinematics,
+            statevars={
+                "points": statevars["points"],
+                "face": statevars["face"][index],
+                "coordinates": statevars["coordinates"][index],
+            },
+            x=x,
+            pressure=pressure,
+            dpressure=dpressure,
+            stiffness=self.tangential_penalty(pressure, dpressure),
+            friction=self.friction,
+            stress=stress,
+        )
+
+        face[kinematics["point"]] = results["face"]
+        coordinates[:, kinematics["point"]] = results["coordinates"]
+
+        return results, face, coordinates
 
     def _vector(self, field=None, parallel=False, resize=None):
         """Assemble the sparse contact force vector. The vectors of the face-pairs of
@@ -1330,11 +1671,17 @@ class SolidBodyContactNitsche(SolidBodyContact):
         kinematics = self._extract(field=field, parallel=parallel)
 
         values, dofs = [], []
-        for pair, kin, pressure, weight in zip(
-            self.pairs, kinematics, self.results.pressure, self._weights
+        for pair, kin, pressure, weight, fr in zip(
+            self.pairs, kinematics, self.results.pressure, self._weights, self._friction
         ):
             if kin is not None:
-                values.append(pair.vector(kin, -weight * pressure))
+                vector = pair.vector(kin, -weight * pressure)
+
+                # the tangential tractions are weighted like the contact pressure
+                if fr is not None:
+                    vector += weight * pair.vector_friction(kin, fr)
+
+                values.append(vector)
                 dofs.append(pair.dofs(kin))
 
         return self._assemble_vector(values, dofs, resize=resize)
@@ -1348,31 +1695,50 @@ class SolidBodyContactNitsche(SolidBodyContact):
         statevars = self.results.statevars["material"]
 
         values, dofs = [], []
-        for pair, surface, kin, traction, weight, sv in zip(
+        for pair, surface, kin, traction, weight, sv, fr in zip(
             self.pairs,
             self.surfaces,
             kinematics,
             self._traction,
             self._weights,
             statevars,
+            self._friction,
         ):
             if kin is not None:
                 pressure, dpressure = self.pressure(kin["gap"], traction["normal"])
 
+                # the change of the traction vector is required by the friction, i.e.
+                # the elasticity tensor of the material model is evaluated once
+                variation = None
+                if fr is not None:
+                    variation = surface.variation(kin, traction, sv, vector=True)
+
                 # the weights are constant, i.e. the weighted contact pressure and its
                 # derivative are passed to the stiffness matrix
-                values.append(
-                    surface.matrix(
+                matrix = surface.matrix(
+                    pair,
+                    kin,
+                    traction,
+                    sv,
+                    weight * pressure,
+                    weight * dpressure,
+                    self.penalty,
+                    geometric=self.geometric_stiffness,
+                    variation=variation,
+                )
+
+                if fr is not None:
+                    matrix += weight * surface.matrix_friction(
                         pair,
                         kin,
                         traction,
-                        sv,
-                        weight * pressure,
-                        weight * dpressure,
+                        fr,
+                        variation,
                         self.penalty,
                         geometric=self.geometric_stiffness,
                     )
-                )
+
+                values.append(matrix)
                 dofs.append(surface.dofs(pair, kin))
 
         return self._assemble_matrix(values, dofs, resize=resize)

@@ -3,6 +3,14 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+### Added
+- Added Coulomb friction to `SolidBodyContactNitsche` by the new arguments `friction` and `penalty_tangential`. The trial tangential contact traction contains the tangential part of the traction vector of the solid body, like the contact pressure contains its normal component, i.e. `t_T = Proj(λ_T - γ_T e)` on the Coulomb limit `μ p_N` of the Nitsche contact pressure. The elastic slip `e` is evaluated w.r.t. the anchors of the friction of `SolidBodyContact`, i.e. a sticking contact zone does not creep under a constant load. The elastic slip of a sticking integration point is given by the discretization error of the stress at the contact surface, i.e. it doesn't grow with the tangential contact traction, and a homogeneous stress state on matching meshes is reproduced exactly (patch test), independent of the Nitsche parameters. The tangential Nitsche parameter `γ_T` is the Nitsche parameter by default. The consistent stiffness matrix contains the change of the tangential stress of the solid body and the change of the Coulomb limit. The tangential contact tractions and the sliding integration points are stored in `results.shear` and `results.slip`, the anchors are stored in the state variables and they are restored on a cutback.
+- Added the methods `ContactSurfacePair.variations_slip()` and `ContactSurfacePair.variations_friction()`, i.e. the change of the elastic slip and the change of the tangential traction of the return mapping, which are shared by the friction of `SolidBodyContact` and `SolidBodyContactNitsche`, and the argument `stress` of `ContactSurfacePair.friction()`.
+- Added the argument `vector` of `SurfaceStress.variation()`, which returns the change of the traction vector instead of its normal component, and the method `SurfaceStress.matrix_friction()`.
+
+### Changed
+- The fraction of the increment after the first contact of an integration point, which comes into contact within an increment (`ContactSurfacePair.anchors()`), is zero for a positive gap. An integration point of a Nitsche contact may be in contact at a small positive gap, which would lead to a division by zero for a gap which is equal to the converged gap. The friction of `SolidBodyContact` is not affected, because its integration points in contact penetrate the primary surface.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

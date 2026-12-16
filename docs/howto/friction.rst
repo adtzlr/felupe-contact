@@ -3,7 +3,7 @@
 Friction
 ~~~~~~~~
 
-A :class:`~felupe_contact.SolidBodyContact` is frictionless by default. A positive friction coefficient ``friction`` adds Coulomb friction, i.e. the integration points of the secondary surface stick to the primary surface until the tangential contact traction reaches the friction coefficient times the contact pressure. Then, they slide. In this guide, a rubber block is pressed on a stiff base and is moved tangentially afterwards. The lower block is a thousand times stiffer than the rubber block, i.e. the material parameters are given for each cell of the mesh.
+A :class:`~felupe_contact.SolidBodyContact` and a :class:`~felupe_contact.SolidBodyContactNitsche` are frictionless by default. A positive friction coefficient ``friction`` adds Coulomb friction, i.e. the integration points of the secondary surface stick to the primary surface until the tangential contact traction reaches the friction coefficient times the contact pressure. Then, they slide. In this guide, a rubber block is pressed on a stiff base and is moved tangentially afterwards. The lower block is a thousand times stiffer than the rubber block, i.e. the material parameters are given for each cell of the mesh.
 
 ..  plot::
     :context: reset
@@ -142,6 +142,77 @@ Decrease the elastic slip to reduce the movement of the sticking integration poi
     ...     secondary, primary, items=[solid], friction=0.3, penalty_tangential=100.0
     ... )
     >>> contact = SolidBodyContact(secondary, primary, items=[solid], friction=np.inf)
+
+Nitsche contact
+---------------
+A :class:`~felupe_contact.SolidBodyContactNitsche` takes a friction coefficient too. Its tangential contact tractions contain the tangential stress of the solid body, like its contact pressure contains the normal stress, see Eq. :eq:`nitsche-traction-tangential`. Hence, there is no allowable elastic slip: the elastic slip of a sticking integration point is given by the discretization error of the stress at the contact surface, i.e. it doesn't grow with the tangential contact traction. The rubber block and the base are solid bodies with their own material models. For large sliding of a soft body on a stiff body, the single-pass contact with the rubber surface as secondary surface is used.
+
+..  plot::
+    :context:
+    :nofigs:
+
+    >>> from felupe_contact import SolidBodyContactNitsche
+    >>>
+    >>> container = fem.MeshContainer([base, block], merge=True)
+    >>> field = fem.FieldContainer([fem.Field(region, dim=3)])
+    >>> fields = [
+    ...     fem.FieldContainer([fem.Field(fem.RegionHexahedron(m), dim=3)])
+    ...     for m in container.meshes
+    ... ]
+    >>> for f in fields:
+    ...     f.link(field)
+    >>>
+    >>> metal = fem.SolidBody(fem.NeoHooke(mu=1000.0, bulk=5000.0), fields[0])
+    >>> rubber = fem.SolidBodyNearlyIncompressible(
+    ...     fem.NeoHooke(mu=1.0), fields[1], bulk=100.0
+    ... )
+    >>> contact = SolidBodyContactNitsche(rubber, metal, friction=0.3, two_pass=False)
+    >>>
+    >>> boundaries = {
+    ...     "fixed": fem.Boundary(field[0], fz=0.0),
+    ...     "x": fem.Boundary(field[0], mask=top, skip=(0, 1, 1)),
+    ...     "y": fem.Boundary(field[0], mask=top, skip=(1, 0, 1)),
+    ...     "z": fem.Boundary(field[0], mask=top, skip=(1, 1, 0)),
+    ... }
+
+A cutback subdivides the substeps of the transition from sticking to sliding of the whole contact zone, which fail to converge. The tangential force of gross sliding is equal to the friction coefficient times the normal force.
+
+..  plot::
+    :context:
+    :nofigs:
+
+    >>> press = fem.Step(
+    ...     items=[metal, rubber, contact],
+    ...     ramp={boundaries["z"]: fem.math.linsteps([0, -0.1], num=2)},
+    ...     boundaries=boundaries,
+    ... )
+    >>> move = fem.Step(
+    ...     items=[metal, rubber, contact],
+    ...     ramp={boundaries["x"]: fem.math.linsteps([0, 0.3], num=6)},
+    ...     boundaries=boundaries,
+    ... )
+    >>> job = fem.CharacteristicCurve(
+    ...     steps=[press, move], boundary=boundaries["x"], plugins=[fem.CutbackPlugin()]
+    ... )
+    >>> job = job.evaluate(x0=field, verbose=0)
+    >>>
+    >>> force = job.y[-1]
+    >>> print(f"{force[0] / force[2]:.2f}")
+    -0.30
+
+The tangential Nitsche parameter ``penalty_tangential`` is equal to the Nitsche parameter by default. A sticking contact zone is consistent for every tangential Nitsche parameter, i.e. it only affects the elastic slip of the discrete solution and the convergence of the Newton-Raphson method. A smaller tangential Nitsche parameter, e.g. a tenth of the Nitsche parameter, improves the convergence of the transition from sticking to sliding.
+
+..  plot::
+    :context:
+    :nofigs:
+
+    >>> contact = SolidBodyContactNitsche(
+    ...     rubber,
+    ...     metal,
+    ...     friction=0.3,
+    ...     two_pass=False,
+    ...     penalty_tangential=0.1 * contact.penalty,
+    ... )
 
 State variables and cutbacks
 ----------------------------

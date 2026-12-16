@@ -1856,12 +1856,15 @@ class ContactSurfacePair:
         position w.r.t. the converged current face. This avoids friction forces from
         the tangential movement before the contact is established, also for large
         increments. The same approach is used by :class:`felupe.ContactRigidPlane`.
+        An integration point of a Nitsche contact may be in contact at a (small)
+        positive gap, see :class:`~felupe_contact.SolidBodyContactNitsche`. It has not
+        touched the primary surface yet, i.e. its fraction is zero.
 
         ..  math::
             :label: friction-first-contact
 
             s = \begin{cases}
-                \dfrac{-g}{g_n - g} & g_n > 0 \\
+                \max \left( \dfrac{-g}{g_n - g},\ 0 \right) & g_n > 0 \\
                 1 & \text{else}
             \end{cases}
         """
@@ -1922,11 +1925,14 @@ class ContactSurfacePair:
                 mode=(1, 1),
             )
 
-            # the fraction of the increment after the first contact
+            # the fraction of the increment after the first contact. an integration
+            # point at a positive gap (a Nitsche contact) has not touched the primary
+            # surface yet
             g = gap[new]
-            first = gap_n > 0
             s, ds = np.ones_like(g), np.zeros_like(g)
+            s[gap_n > 0] = 0.0
 
+            first = (gap_n > 0) & (g < 0)
             s[first] = -g[first] / (gap_n[first] - g[first])
             ds[first] = -gap_n[first] / (gap_n[first] - g[first]) ** 2
 
@@ -1999,7 +2005,15 @@ class ContactSurfacePair:
         return coordinates
 
     def friction(
-        self, kinematics, statevars, x, pressure, dpressure, stiffness, friction
+        self,
+        kinematics,
+        statevars,
+        x,
+        pressure,
+        dpressure,
+        stiffness,
+        friction,
+        stress=None,
     ):
         r"""Return the tangential contact tractions of a Coulomb friction law, evaluated
         by a return mapping from the state of the last converged increment, together
@@ -2025,6 +2039,13 @@ class ContactSurfacePair:
         friction : float
             The friction coefficient :math:`\mu`. An infinite friction coefficient
             prevents sliding.
+        stress : ndarray of shape (dim, npairs) or None, optional
+            The tangential part :math:`\boldsymbol{\lambda}_T` of the traction vector of
+            the solid body of the secondary surface, which is subtracted from the trial
+            tangential traction of a Nitsche contact, see
+            :class:`~felupe_contact.SolidBodyContactNitsche` (default is None). If
+            None, the trial tangential traction is given by the tangential penalty
+            stiffness only.
 
         Returns
         -------
@@ -2082,6 +2103,13 @@ class ContactSurfacePair:
         displacements within an increment. An integration point, which is located on
         the limit, sticks. This is the case at the beginning of an increment for an
         integration point which slides in the last converged increment.
+
+        For a Nitsche contact, the tangential part of the traction vector of the solid
+        body is subtracted from the trial tangential traction, i.e.
+        :math:`\boldsymbol{t}_t^{trial} = \epsilon_t\ \boldsymbol{e} -
+        \boldsymbol{\lambda}_T`, and the return-mapped elastic slip is
+        :math:`\boldsymbol{e}_{ref} = (\boldsymbol{t}_t + \boldsymbol{\lambda}_T) /
+        \epsilon_t`, see :class:`~felupe_contact.SolidBodyContactNitsche`.
         """
 
         point, face = kinematics["point"], kinematics["face"]
@@ -2105,9 +2133,14 @@ class ContactSurfacePair:
         e0 = w - normal * nw
         e = scale * e0
 
-        # the trial tangential traction
+        # the trial tangential traction (minus the tangential traction of the solid
+        # body for a Nitsche contact)
         stiffness, dstiffness = stiffness
         trial = stiffness * e
+
+        if stress is not None:
+            trial = trial - stress
+
         norm_trial = norm(trial, axis=0)
 
         # the integration points which slide: the trial traction exceeds the limit
@@ -2126,7 +2159,13 @@ class ContactSurfacePair:
         if np.any(slide):
             ratio = limit[slide] / norm_trial[slide]
             traction[:, slide] *= ratio
-            e_ref[:, slide] *= ratio
+
+            # the elastic slip which reproduces the return-mapped tangential traction
+            if stress is None:
+                e_ref[:, slide] *= ratio
+            else:
+                total = traction[:, slide] + stress[:, slide]
+                e_ref[:, slide] = total / stiffness[slide]
 
         # the contravariant tangent vectors. the inverse of a tensor is not contiguous
         # in memory, which slows down the contractions by einsum
@@ -2154,6 +2193,7 @@ class ContactSurfacePair:
 
         return {
             "traction": traction,
+            "trial": trial,
             "slide": slide,
             "face": face,
             "coordinates": coordinates_new,
@@ -2286,7 +2326,6 @@ class ContactSurfacePair:
         """
 
         point = kinematics["point"]
-        normal = kinematics["normal"]
         npairs = len(point)
 
         q, c = np.divmod(point, self.ncells)
@@ -2294,55 +2333,13 @@ class ContactSurfacePair:
 
         h, hp = self.h[:, q], kinematics["h"]
 
-        b, A, B = self.variations(kinematics)
-        b = np.concatenate(b)
+        E, b, Xi, _ = self.variations_slip(kinematics, results, geometric=geometric)
 
-        # the change of the relative position of the integration point and its anchor
-        identity = np.eye(self.dim)
-        W = np.concatenate(
-            [
-                np.einsum("ap,ij->iajp", h, identity).reshape(
-                    self.dim, self.nvars, npairs
-                ),
-                -np.einsum("ap,ij->iajp", results["h_ref"], identity).reshape(
-                    self.dim, self.nvars_primary, npairs
-                ),
-            ],
-            axis=1,
+        # the change of the trial tangential traction and of the tangential traction
+        trial = results["stiffness"] * E + results["e"][:, None] * (
+            results["dstiffness"] * b
         )
-
-        # the change of the elastic slip
-        E = W - normal[:, None] * np.einsum("ip,ivp->vp", normal, W)
-
-        if geometric:
-            # the change of the natural element coordinates of the projection and of
-            # the unit normal vector
-            Xi, N = self.variations_projection(
-                kinematics, A, B, contravariant=results["contravariant"]
-            )
-
-            w = results["w"]
-            E -= results["nw"] * N + normal[:, None] * np.einsum("ip,ivp->vp", w, N)
-
-        E = results["scale"] * E + results["e0"][:, None] * (results["dscale"] * b)
-
-        # the change of the tangential traction, sticking integration points
-        e = results["e"]
-        T = results["stiffness"] * E + e[:, None] * (results["dstiffness"] * b)
-
-        # sliding integration points
-        slide = results["slide"]
-
-        if np.any(slide):
-            es = e[:, slide]
-            es_norm = norm(es, axis=0)
-            direction = es / es_norm
-            Es = E[..., slide]
-
-            dp = results["dpressure"][slide] * b[:, slide]
-            T[..., slide] = results["friction"] * direction[:, None] * dp + (
-                results["limit"][slide] / es_norm
-            ) * (Es - direction[:, None] * np.einsum("ip,ivp->vp", direction, Es))
+        T = self.variations_friction(results, trial, results["dpressure"] * b)
 
         # the rows of the secondary (test) and of the primary surface
         K = np.concatenate(
@@ -2366,6 +2363,116 @@ class ContactSurfacePair:
             K = (K + K.transpose(1, 0, 2)) / 2
 
         return K
+
+    def variations_slip(self, kinematics, results, geometric=True):
+        r"""Return the change of the elastic slip of the friction w.r.t. the
+        displacements of the points of a face-pair, see Eq.
+        :eq:`friction-elastic-slip-linearization`.
+
+        Parameters
+        ----------
+        kinematics : dict
+            The contact kinematics, see :meth:`~ContactSurfacePair.kinematics`.
+        results : dict
+            The results of the friction law, see :meth:`friction`.
+        geometric : bool, optional
+            Flag to include the change of the normal vector and of the projected point
+            (default is True).
+
+        Returns
+        -------
+        E : ndarray of shape (dim, nvars + nvars_primary, npairs)
+            The change of the elastic slip :math:`\Delta \boldsymbol{e}`.
+        b : ndarray of shape (nvars + nvars_primary, npairs)
+            The variation of the gap, see :meth:`variations_gap`.
+        Xi : ndarray of shape (dim - 1, nvars + nvars_primary, npairs) or None
+            The change of the natural element coordinates of the projected points, see
+            :meth:`variations_projection`. None if ``geometric`` is False.
+        N : ndarray of shape (dim, nvars + nvars_primary, npairs) or None
+            The change of the outward unit normal vectors, see
+            :meth:`variations_projection`. None if ``geometric`` is False.
+        """
+
+        normal = kinematics["normal"]
+        npairs = len(kinematics["point"])
+
+        h = self.h[:, kinematics["point"] // self.ncells]
+
+        b, A, B = self.variations(kinematics)
+        b = np.concatenate(b)
+
+        # the change of the relative position of the integration point and its anchor
+        identity = np.eye(self.dim)
+        W = np.concatenate(
+            [
+                np.einsum("ap,ij->iajp", h, identity).reshape(
+                    self.dim, self.nvars, npairs
+                ),
+                -np.einsum("ap,ij->iajp", results["h_ref"], identity).reshape(
+                    self.dim, self.nvars_primary, npairs
+                ),
+            ],
+            axis=1,
+        )
+
+        # the change of the elastic slip
+        E = W - normal[:, None] * np.einsum("ip,ivp->vp", normal, W)
+        Xi, N = None, None
+
+        if geometric:
+            # the change of the natural element coordinates of the projection and of
+            # the unit normal vector
+            Xi, N = self.variations_projection(
+                kinematics, A, B, contravariant=results["contravariant"]
+            )
+
+            w = results["w"]
+            E -= results["nw"] * N + normal[:, None] * np.einsum("ip,ivp->vp", w, N)
+
+        E = results["scale"] * E + results["e0"][:, None] * (results["dscale"] * b)
+
+        return E, b, Xi, N
+
+    @staticmethod
+    def variations_friction(results, trial, pressure):
+        r"""Return the change of the tangential traction of the friction, see Eq.
+        :eq:`friction-traction-linearization`.
+
+        Parameters
+        ----------
+        results : dict
+            The results of the friction law, see :meth:`friction`.
+        trial : ndarray of shape (dim, nvars, npairs)
+            The change of the trial tangential traction.
+        pressure : ndarray of shape (nvars, npairs)
+            The change of the contact pressure.
+
+        Returns
+        -------
+        ndarray of shape (dim, nvars, npairs)
+            The change of the tangential traction. The change of a sticking integration
+            point is the change of the trial tangential traction. A sliding integration
+            point is located on the Coulomb limit, i.e. only the change of the
+            direction of the trial tangential traction and the change of the contact
+            pressure contribute.
+        """
+
+        T = trial.copy()
+        slide = results["slide"]
+
+        if np.any(slide):
+            ts = results["trial"][:, slide]
+            ts_norm = norm(ts, axis=0)
+            direction = ts / ts_norm
+
+            # the change of the direction and of the limit of the tangential traction
+            Ts = trial[..., slide]
+            Ts = Ts - direction[:, None] * np.einsum("ip,ivp->vp", direction, Ts)
+            limit = results["friction"] * direction[:, None] * pressure[:, slide]
+
+            T[..., slide] = limit + results["limit"][slide] / ts_norm * Ts
+
+        return T
 
 
 class SolidBodyContact:
