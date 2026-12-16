@@ -98,7 +98,8 @@ def test_stiff_body_in_single_precision_converges():
     assert np.isclose(forces[np.float32], forces[np.float64], rtol=1e-2)
 
 
-def test_nitsche_dtype_of_the_field():
+@pytest.mark.parametrize("friction", [0.0, 0.3])
+def test_nitsche_dtype_of_the_field(friction):
     dtype = np.float32
     block = fem.Rectangle(a=(0, 0), b=(1, 1), n=(4, 4))
     mesh = fem.MeshContainer(
@@ -107,9 +108,10 @@ def test_nitsche_dtype_of_the_field():
     region = fem.RegionQuad(mesh).astype(dtype)
     field = fem.FieldContainer([fem.FieldPlaneStrain(region, dim=2, dtype=dtype)])
     solid = fem.SolidBody(fem.NeoHooke(mu=1.0, bulk=50.0), field)
-    contact = SolidBodyContactNitsche(solid, max_distance=0.4)
+    contact = SolidBodyContactNitsche(solid, max_distance=0.4, friction=friction)
 
     field[0].values[mesh.points[:, 1] > 1.0, 1] = dtype(-0.1)
+    field[0].values[mesh.points[:, 1] > 1.0, 0] = dtype(0.05)
 
     assert contact.assemble.vector(field).dtype == dtype
     assert contact.assemble.matrix(field).dtype == dtype

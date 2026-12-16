@@ -38,7 +38,7 @@ The contact is an item of FElupe, i.e. it is added to the items of a :class:`~fe
 
    + a :class:`contact between the surfaces of deformable solid bodies <felupe_contact.SolidBodyContact>` (surface-to-surface, penalty-based) with optional :ref:`Coulomb friction <how-to-friction>`
 
-   + a frictionless :class:`Nitsche contact <felupe_contact.SolidBodyContactNitsche>` between solid bodies, whose contact pressure contains the normal stress of the bodies, i.e. its penetration doesn't grow with the contact pressure
+   + a :class:`Nitsche contact <felupe_contact.SolidBodyContactNitsche>` between solid bodies with optional :ref:`Coulomb friction <how-to-friction>`, whose contact tractions contain the stress of the bodies, i.e. its penetration doesn't grow with the contact pressure and its elastic slip doesn't grow with the tangential contact traction
 
    + an item of FElupe, i.e. it is used in a :class:`~felupe.Step`, a :class:`~felupe.Job` and a :class:`~felupe.CharacteristicCurve`, and with the :class:`~felupe.CutbackPlugin` and the :class:`~felupe.LinesearchPlugin`
 
