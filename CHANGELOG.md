@@ -3,6 +3,9 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+### Added
+- Added a section about the Nitsche contact to the how-to guide *Penalty Stiffness and Convergence*. The gap of a converged state of a Nitsche contact is given by the discretization error of the normal stress on the contact surface, divided by the Nitsche parameter. A small `penalty_scale` may lead to a visible air gap, because a compressive normal stress transmits a contact pressure across a small positive gap. In contrast to a penalty contact, a smaller `penalty_scale` is not a reliable remedy for a Newton-Raphson method which doesn't converge, a cutback is recommended instead. A larger `smoothing` doesn't smooth the discretization error of the normal stress. The accuracy depends on a locking-free formulation and a refined mesh in the contact zone.
+
 ### Changed
 - The estimated parameters of a contact of an axisymmetric solid body on the rotation axis are evaluated without the faces on the rotation axis: the characteristic size of the faces (the default smoothing and elastic slip), the estimated penalty stiffness of `SolidBodyContact` and the stiffness of the bodies of `SolidBodyContactNitsche` (the Nitsche parameter and the weights of a two-pass contact). The points of these faces, which are not located on any other face, are not points of the contact surfaces anymore.
 
