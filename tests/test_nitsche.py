@@ -87,6 +87,18 @@ def solid_body(mesh, field_type=fem.Field, region=fem.RegionHexahedron, kind="so
         mesh = mesh.copy()
         mesh.points[:, 1] += 0.5
 
+    if kind == "mixed":
+        # a nearly incompressible material on mixed fields (displacement, pressure and
+        # volume ratio)
+        kwargs = {
+            fem.FieldAxisymmetric: {"axisymmetric": True},
+            fem.FieldPlaneStrain: {"planestrain": True},
+        }.get(field_type, {})
+        field = fem.FieldsMixed(region(mesh), n=3, **kwargs)
+        umat = fem.NearlyIncompressible(fem.NeoHooke(mu=1.0), bulk=20.0)
+
+        return field, fem.SolidBody(umat=umat, field=field)
+
     field = fem.FieldContainer([field_type(region(mesh), dim=dim)])
 
     if kind == "solid":
@@ -326,7 +338,7 @@ def patch_test(cls, dim=3, kind="solid", move=-0.2, **kwargs):
 
 
 @pytest.mark.parametrize("dim", [2, 3])
-@pytest.mark.parametrize("kind", ["solid", "incompressible"])
+@pytest.mark.parametrize("kind", ["solid", "incompressible", "mixed"])
 def test_patch_test(dim, kind):
     """The contact pressure of a homogeneous stress state is equal to the normal stress
     of the solid bodies and the gap is zero, independent of the Nitsche parameter. A
@@ -392,7 +404,7 @@ def solve(kind="solid", move=-0.3, num=3, plugins=None, **kwargs):
     return contact, solid, job
 
 
-@pytest.mark.parametrize("kind", ["solid", "incompressible", "viscoelastic"])
+@pytest.mark.parametrize("kind", ["solid", "incompressible", "viscoelastic", "mixed"])
 def test_job(kind):
     """The Nitsche contact converges in a job, the contact pressure is positive and the
     state variables of the material model are updated."""
@@ -726,11 +738,18 @@ def test_invalid_solid_bodies():
     with pytest.raises(TypeError, match="material model"):
         SolidBodyContactNitsche(solid, field)
 
+    # only scalar dual fields of a mixed-field formulation are supported
     region = fem.RegionHexahedron(mesh)
-    mixed = fem.FieldsMixed(region, n=3)
+    mixed = fem.FieldsMixed(region, n=2, dim=3)
     umat = fem.ThreeFieldVariation(fem.NeoHooke(mu=1.0, bulk=5.0))
 
-    with pytest.raises(NotImplementedError, match="mixed-field"):
+    with pytest.raises(NotImplementedError, match="scalar dual fields"):
+        SolidBodyContactNitsche(fem.SolidBody(umat, mixed))
+
+    mixed = fem.FieldsMixed(region, n=3)
+    mixed.take = [0, 1, 2]
+
+    with pytest.raises(NotImplementedError, match="take"):
         SolidBodyContactNitsche(fem.SolidBody(umat, mixed))
 
     boundary = fem.FieldContainer(
