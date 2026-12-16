@@ -14,7 +14,7 @@ felupe-contact is an extension package for [FElupe](https://github.com/adtzlr/fe
 - ✅ a [contact between the surfaces of solid bodies](https://felupe-contact.readthedocs.io/en/latest/felupe_contact.html#felupe_contact.SolidBodyContact) (surface-to-surface, penalty-based) with optional [Coulomb friction](https://felupe-contact.readthedocs.io/en/latest/howto/friction.html)
 - ✅ a [Nitsche contact between solid bodies](https://felupe-contact.readthedocs.io/en/latest/felupe_contact.html#felupe_contact.SolidBodyContactNitsche) with optional Coulomb friction, whose penetration doesn't grow with the contact pressure and whose elastic slip doesn't grow with the tangential contact traction, also for bodies of very different stiffness (rubber-to-metal)
 - ✅ three-dimensional, plane strain and axisymmetric problems
-- ✅ all boundary regions of FElupe, i.e. faces with linear or quadratic shape functions of quads, hexahedrons, triangles and tetrahedrons
+- ✅ all boundary regions of FElupe, i.e. faces with linear or quadratic shape functions of quads, hexahedrons, triangles and tetrahedrons, also for contact surfaces of different cell types
 - ✅ an item of FElupe, i.e. it is used in a `Step` and in a `Job` like a `SolidBody`
 - ✅ created directly on solid bodies with all faces on the outline of their meshes, i.e. no boundary regions are required
 - ✅ an efficient and robust contact search for contact surfaces with all faces, e.g. of many bodies

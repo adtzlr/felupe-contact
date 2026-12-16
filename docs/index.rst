@@ -44,7 +44,7 @@ The contact is an item of FElupe, i.e. it is added to the items of a :class:`~fe
 
    + three-dimensional, :class:`plane strain <felupe.FieldPlaneStrain>` and :class:`axisymmetric <felupe.FieldAxisymmetric>` problems
 
-   + all boundary regions of FElupe, i.e. faces with linear or quadratic shape functions of quads, hexahedrons, triangles and tetrahedrons
+   + all boundary regions of FElupe, i.e. faces with linear or quadratic shape functions of quads, hexahedrons, triangles and tetrahedrons, also for :ref:`contact surfaces of different cell types <how-to-surfaces-cell-types>`
 
    + contact surfaces given by all faces on the outline of a mesh, i.e. no manual assignment of the faces in the contact zone is required
 

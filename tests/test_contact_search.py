@@ -10,6 +10,9 @@ from felupe_contact._solidbody_contact import (
     ContactSurfacePair,
     closest_point_projection,
     connected_bodies,
+    pad,
+    sparse_matrix,
+    sparsity_pattern,
     unit_normals,
 )
 
@@ -480,3 +483,38 @@ def test_sparsity_pattern_is_reused():
     contact.assemble.matrix()
 
     assert contact._pattern[1] is not pattern
+
+
+def test_assembly_of_face_pairs_of_different_sizes():
+    """The stiffness matrices of face-pairs with different numbers of points, e.g. of
+    contact surfaces with different cell types, are padded to the largest size. The
+    padded assembly is equal to the sum of the assemblies of both groups."""
+
+    dim, size = 2, 20
+    rng = np.random.default_rng(seed=0)
+
+    # the face-pairs of both groups have 3 and 5 points
+    points = [rng.choice(10, size=(4, 3)), rng.choice(10, size=(2, 5))]
+    dofs = [(dim * p[..., None] + np.arange(dim)).reshape(len(p), -1) for p in points]
+    values = [rng.random((d.shape[1], d.shape[1], len(d))) for d in dofs]
+
+    padded_values, padded_dofs = pad(values, dofs, dim)
+
+    assert [v.shape for v in padded_values] == [(10, 10, 4), (10, 10, 2)]
+    assert [d.shape for d in padded_dofs] == [(4, 10), (2, 10)]
+
+    # the padded degrees of freedom are still numbered point-wise
+    assert np.all(padded_dofs[0].reshape(4, -1, dim) % dim == np.arange(dim))
+    assert padded_values[1] is values[1]
+
+    matrix = sparse_matrix(
+        np.concatenate(padded_values, axis=-1),
+        sparsity_pattern(np.concatenate(padded_dofs), size, dim),
+        dim,
+    )
+    reference = sum(
+        sparse_matrix(v, sparsity_pattern(d, size, dim), dim)
+        for v, d in zip(values, dofs)
+    )
+
+    assert np.allclose(matrix.toarray(), reference.toarray())
