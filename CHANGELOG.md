@@ -3,6 +3,12 @@ All notable changes to this project will be documented in this file. The format 
 
 ## [Unreleased]
 
+### Added
+- Added the support of the boundary regions of the MINI elements of FElupe v12.6 for `SolidBodyContact` and `SolidBodyContactNitsche`: `RegionTriangleMINIBoundary` and `RegionTetraMINIBoundary`. The contact surfaces of a solid body on a `RegionTriangleMINI` or on a `RegionTetraMINI` are created on these boundary regions, e.g. for a (nearly) incompressible material on `FieldsMixed`. The cells of a boundary region keep their bubble point, but the shape function of the bubble point is zero on the faces, i.e. the faces are linear lines or triangles. They are integrated like the faces of linear triangles or tetrahedrons (two integration points per edge, three integration points per triangle). The scale of the bubble function (`bubble_multiplier`) is taken from the region of the solid body.
+
+### Changed
+- Require FElupe v12.6 or later.
+
 ## [0.3.1] - 2026-12-15
 
 ### Changed

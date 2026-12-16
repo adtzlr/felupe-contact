@@ -19,8 +19,12 @@ from felupe import (
     RegionQuadraticTriangleBoundary,
     RegionTetra,
     RegionTetraBoundary,
+    RegionTetraMINI,
+    RegionTetraMINIBoundary,
     RegionTriangle,
     RegionTriangleBoundary,
+    RegionTriangleMINI,
+    RegionTriangleMINIBoundary,
     RegionTriQuadraticHexahedron,
     RegionTriQuadraticHexahedronBoundary,
     TetrahedronBoundaryQuadrature,
@@ -34,11 +38,13 @@ BOUNDARY_REGIONS = {
     RegionBiQuadraticQuad: RegionBiQuadraticQuadBoundary,
     RegionTriangle: RegionTriangleBoundary,
     RegionQuadraticTriangle: RegionQuadraticTriangleBoundary,
+    RegionTriangleMINI: RegionTriangleMINIBoundary,
     RegionHexahedron: RegionHexahedronBoundary,
     RegionQuadraticHexahedron: RegionQuadraticHexahedronBoundary,
     RegionTriQuadraticHexahedron: RegionTriQuadraticHexahedronBoundary,
     RegionTetra: RegionTetraBoundary,
     RegionQuadraticTetra: RegionQuadraticTetraBoundary,
+    RegionTetraMINI: RegionTetraMINIBoundary,
 }
 
 # the quadrature rules of the boundary regions of the simplex regions, which differ
@@ -51,8 +57,14 @@ BOUNDARY_QUADRATURES = {
     RegionTriangleBoundary: lambda: TriangleBoundaryQuadrature(order=2),
     # three integration points per quadratic line (edge)
     RegionQuadraticTriangleBoundary: lambda: TriangleBoundaryQuadrature(order=4),
+    # two integration points per line (edge) of a triangle-MINI, the shape function of
+    # the bubble point is zero on the edges
+    RegionTriangleMINIBoundary: lambda: TriangleBoundaryQuadrature(order=2),
     # three integration points per triangle
     RegionTetraBoundary: lambda: TetrahedronBoundaryQuadrature(order=2),
+    # three integration points per triangle of a tetra-MINI, the shape function of the
+    # bubble point is zero on the faces
+    RegionTetraMINIBoundary: lambda: TetrahedronBoundaryQuadrature(order=2),
     # seven integration points per quadratic triangle (all weights are positive)
     RegionQuadraticTetraBoundary: lambda: TetrahedronBoundaryQuadrature(order=5),
 }
@@ -109,6 +121,17 @@ def boundary_region(region, mask=None):
 
     >>> boundary.quadrature.npoints
     3
+
+    The boundary region of a MINI element keeps the bubble point of a cell, but its
+    faces are linear triangles because the bubble function is zero on the faces.
+
+    >>> region = fem.RegionTetraMINI(mesh.triangulate().add_midpoints_volumes())
+    >>> boundary = boundary_region(region)
+    >>> type(boundary).__name__
+    'RegionTetraMINIBoundary'
+
+    >>> boundary.mesh.cells.shape[1], boundary.mesh.cells_faces.shape[1]
+    (5, 3)
     """
 
     for cls in type(region).__mro__:
@@ -118,6 +141,11 @@ def boundary_region(region, mask=None):
 
             if boundary in BOUNDARY_QUADRATURES:
                 kwargs["quadrature"] = BOUNDARY_QUADRATURES[boundary]()
+
+            # the boundary region of a MINI element takes the scale of the bubble
+            # function of the region of the solid body
+            if hasattr(region.element, "bubble_multiplier"):
+                kwargs["bubble_multiplier"] = region.element.bubble_multiplier
 
             return boundary(region.mesh, mask=mask, **kwargs)
 

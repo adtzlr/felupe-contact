@@ -116,7 +116,7 @@ or by a clone of the repository in editable mode.
 
 felupe-contact has minimal requirements, all available at PyPI supporting all platforms.
 
-* `felupe <https://github.com/adtzlr/felupe>`_ (v12.5 or later) for the finite element infrastructure
+* `felupe <https://github.com/adtzlr/felupe>`_ (v12.6 or later) for the finite element infrastructure
 * `numpy <https://github.com/numpy/numpy>`_ for array operations
 * `scipy <https://github.com/scipy/scipy>`_ for sparse matrices and the contact search
 

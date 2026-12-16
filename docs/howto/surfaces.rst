@@ -56,6 +56,8 @@ The boundary region is looked up for the type of the region of the displacement 
         - :class:`~felupe.RegionTriangleBoundary`
     *   - :class:`~felupe.RegionQuadraticTriangle`
         - :class:`~felupe.RegionQuadraticTriangleBoundary`
+    *   - :class:`~felupe.RegionTriangleMINI`
+        - :class:`~felupe.RegionTriangleMINIBoundary`
     *   - :class:`~felupe.RegionHexahedron`
         - :class:`~felupe.RegionHexahedronBoundary`
     *   - :class:`~felupe.RegionQuadraticHexahedron`
@@ -66,8 +68,12 @@ The boundary region is looked up for the type of the region of the displacement 
         - :class:`~felupe.RegionTetraBoundary`
     *   - :class:`~felupe.RegionQuadraticTetra`
         - :class:`~felupe.RegionQuadraticTetraBoundary`
+    *   - :class:`~felupe.RegionTetraMINI`
+        - :class:`~felupe.RegionTetraMINIBoundary`
 
 The boundary regions of triangles and tetrahedrons are created with more integration points per face than the default quadrature rules of FElupe, i.e. at least as many integration points as points per face: two (linear) or three (quadratic) integration points per edge of a triangle and three (linear) or seven (quadratic) integration points per face of a tetrahedron. A single integration point per face of a linear cell is not sufficient for a contact surface. Use the same quadrature rules for given boundary regions of triangles or tetrahedrons, e.g. ``fem.RegionTetraBoundary(mesh, mask=mask, quadrature=fem.TetrahedronBoundaryQuadrature(order=2))``.
+
+The boundary regions of the MINI elements, e.g. of a :class:`~felupe.RegionTetraMINI` for a (nearly) incompressible material on :class:`~felupe.FieldsMixed`, keep the bubble point of a cell. The shape function of the bubble point is zero on the faces, i.e. the faces are linear triangles (or lines) and they are integrated like the faces of linear tetrahedrons (or triangles). The scale of the bubble function (``bubble_multiplier``) is taken from the region of the solid body.
 
 The contact search discards all face-pairs which are not able to touch each other:
 

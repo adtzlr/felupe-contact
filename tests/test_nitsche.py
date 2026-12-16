@@ -214,6 +214,36 @@ def test_stiffness_is_the_tangent_of_the_force(regions, field_type, kind):
     assert np.abs(traction).max() > 0
 
 
+@pytest.mark.parametrize("dim", [2, 3])
+@pytest.mark.parametrize("kind", ["solid", "incompressible"])
+def test_stiffness_is_the_tangent_for_mini_elements(dim, kind):
+    """The stress tensor of a MINI element contains the gradient of the shape function
+    of the bubble point, which is not zero on the faces. The contact stiffness matrix
+    is the tangent of the contact force vector."""
+
+    # the points of the mesh are kept by the triangulation
+    mesh, upper = two_blocks(dim)
+    mesh = mesh.triangulate()
+
+    if dim == 2:
+        mesh = mesh.add_midpoints_faces()
+        region, field_type = fem.RegionTriangleMINI, fem.FieldPlaneStrain
+    else:
+        mesh = mesh.add_midpoints_volumes()
+        region, field_type = fem.RegionTetraMINI, fem.Field
+
+    # the bubble points are located at the centers of the cells
+    upper = np.concatenate([upper, mesh.points[len(upper) :, dim - 1] > 1.01])
+
+    field, solid = solid_body(mesh, field_type, region, kind=kind)
+    contact = SolidBodyContactNitsche(solid, max_distance=0.4)
+
+    assert type(contact.field.region).__name__ == f"{region.__name__}Boundary"
+
+    configure(field, upper)
+    check_tangent(contact, field)
+
+
 def test_stiffness_is_the_tangent_with_state_variables():
     """The stiffness matrix is the tangent of the force vector for a material model
     with state variables, which are evaluated at the integration points of the contact
